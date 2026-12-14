@@ -1,0 +1,15 @@
+{
+  "name": "jenswl-mods",
+  "owner": { "name": "Jens Sonnenberg" },
+  "metadata": {
+    "description": "Mods for Claude Code: changes to Claude's own interface and behaviour."
+  },
+  "plugins": [
+    {
+      "name": "chat-highlighter",
+      "source": "./chat-highlighter",
+      "description": "Colors your messages, grays out tool output, and tracks open decisions in a pane you can answer from, with a status band above the prompt.",
+      "license": "MIT"
+    }
+  ]
+}

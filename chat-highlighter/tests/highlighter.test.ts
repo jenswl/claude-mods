@@ -1,0 +1,828 @@
+import type { On } from 'claude-code'
+import { describe, expect, mock, test } from 'claude-code/testing'
+
+import { describeStatus, recommendedIndex } from '../hooks/register'
+
+const PLUGIN = 'chat-highlighter'
+const SURFACES = ['terminal', 'desktop'] as const
+
+const TOOL = 'mcp__chat-highlighter__decisions'
+
+const PANE = {
+  title: 'Open decisions',
+  isFocused: false,
+  bodyColumns: 60,
+  placement: 'dock' as const,
+  scroll: { offset: 0, bodyRows: 30 },
+  view: {},
+}
+
+const BAND = {
+  hasSurvey: false,
+  isCollapsed: false,
+  isWorking: false,
+  maxRows: 6,
+  bodyColumns: 80,
+  scroll: { offset: 0, bodyRows: 6 },
+  view: {},
+}
+
+// The panes the engine holds: the bottom of ui.panes, ui.open and ui.close.
+const panes = (on: On, calls: string[] = []) => {
+  const open = new Set<string>()
+  on('ui.panes', () => ({
+    value: [...open].map(id => ({ id, title: id, isShown: true, isFocused: false, isPlaced: true })),
+  }))
+  on('ui.open', (_$, e) => {
+    calls.push(`open ${e.id}`)
+    open.add(e.id)
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_$, e) => {
+    calls.push(`close ${e.id}`)
+    open.delete(e.id)
+    return { value: undefined }
+  })
+  return open
+}
+
+// What the engine itself draws when no plugin does: the bottom of the ui.render chain.
+const engineDraws = (on: On) => on('ui.render', () => ({ type: 'engine' as const, ref: 0 }))
+
+const result = (output: unknown, isErrored = false) => ({
+  tool_use_id: 'call-1',
+  tool: 'Bash',
+  output,
+  isErrored,
+})
+
+describe('user messages', () => {
+  test('the person\'s prompt is drawn green, a notification is left to the engine', async ($, on) => {
+    engineDraws(on)
+    for (const surface of SURFACES) {
+      const mine = await $.ui.mount({
+        plugin: PLUGIN,
+        surface,
+        component: 'UserMessage',
+        props: { text: 'hello there', origin: { kind: 'composer' }, isExpanded: false },
+      })
+      expect((await mine.find({ type: 'Text', text: 'hello there' }))?.props.color).toBe('green')
+
+      const note = await $.ui.mount({
+        plugin: PLUGIN,
+        surface,
+        component: 'UserMessage',
+        props: { text: 'build done', origin: { kind: 'task-notification' }, isExpanded: false },
+      })
+      expect(await note.find({ type: 'Text', text: 'build done' })).toBeUndefined()
+    }
+  })
+
+  test('the expanded transcript keeps the engine\'s row', async ($, on) => {
+    engineDraws(on)
+    const ui = await $.ui.mount({
+      plugin: PLUGIN,
+      surface: 'terminal',
+      component: 'UserMessage',
+      props: { text: 'hello there', origin: { kind: 'composer' }, isExpanded: true },
+    })
+    expect(await ui.find({ type: 'Text', text: 'hello there' })).toBeUndefined()
+  })
+})
+
+describe('tool output', () => {
+  test('is collapsed to one line by default', async $ => {
+    for (const surface of SURFACES) {
+      const ui = await $.ui.mount({
+        plugin: PLUGIN,
+        surface,
+        component: 'ToolResult',
+        props: result({ stdout: 'one\ntwo\nthree', stderr: '' }),
+      })
+      expect(await ui.find({ text: /Bash output hidden \(3 lines\)/ })).toBeDefined()
+      expect(await ui.find({ text: 'two' })).toBeUndefined()
+    }
+  })
+
+  test('the toggle reveals it in gray, without ANSI color, and hides it again', async ($, on) => {
+    const clock = mock.clock(on)
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'AbovePrompt', props: BAND })
+    const ui = await $.ui.mount({
+      plugin: PLUGIN,
+      surface: 'terminal',
+      component: 'ToolResult',
+      props: result({ stdout: '\u001b[31mred\u001b[0m\nplain', stderr: '' }),
+    })
+
+    expect(await band.find({ key: 'toggle-output' })).toMatchObject({ props: { label: 'Tool output: hidden' } })
+
+    await band.press({ key: 'toggle-output' })
+    await clock.advance(120)
+    const midway = await ui.findAll({ type: 'Text' })
+    expect(midway.length).toBeGreaterThan(0)
+
+    await clock.advance(400)
+    const shown = await ui.findAll({ type: 'Text' })
+    expect(shown.map(line => line.text)).toEqual(['red', 'plain'])
+    expect(shown.every(line => /^#([0-9a-f]{2})\1\1$/.test(String(line.props.color)))).toBe(true)
+    expect(await band.find({ key: 'toggle-output' })).toMatchObject({ props: { label: 'Tool output: shown' } })
+
+    await band.press({ key: 'toggle-output' })
+    await clock.advance(400)
+    expect(await ui.find({ text: /output hidden/ })).toBeDefined()
+  })
+
+  test('a failed call stays in the engine\'s drawing', async ($, on) => {
+    engineDraws(on)
+    const ui = await $.ui.mount({
+      plugin: PLUGIN,
+      surface: 'terminal',
+      component: 'ToolResult',
+      props: result('boom', true),
+    })
+    expect(await ui.find({ text: /hidden/ })).toBeUndefined()
+  })
+})
+
+describe('questions', () => {
+  test('the dialog is framed light yellow around the engine\'s own', async ($, on) => {
+    engineDraws(on)
+    const ui = await $.ui.mount({
+      plugin: PLUGIN,
+      surface: 'terminal',
+      component: 'AskUserQuestion',
+      props: { tool: 'AskUserQuestion', questions: [] },
+    })
+    expect(await ui.drawn()).toMatchObject({ type: 'Box', props: { borderColor: '#fff2a8' } })
+  })
+
+  test('an open dialog counts as open decisions, with its recommended option', async ($, on) => {
+    const clock = mock.clock(on)
+    const shown = panes(on)
+    let answer!: () => void
+    on('tool.call', { tool: 'AskUserQuestion' }, async () => {
+      await new Promise<void>(resolve => {
+        answer = resolve
+      })
+
+      return { result: { answers: {} } }
+    })
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'AbovePrompt', props: BAND })
+    expect(await band.find({ text: /0 open decisions/ })).toBeDefined()
+
+    const call = $.tool.call({
+      tool: 'AskUserQuestion',
+      tool_use_id: 'ask-1',
+      questions: [
+        {
+          question: 'Which source?',
+          header: 'Source',
+          options: [
+            { label: 'Tool (Recommended)', description: 'the model records them' },
+            { label: 'Haiku', description: 'extracted per turn' },
+          ],
+          multiSelect: false,
+        },
+        { question: 'B?', header: 'B', options: [], multiSelect: false },
+      ],
+    })
+    await clock.settle()
+    expect(await band.find({ text: /2 open decisions/ })).toBeDefined()
+    expect(shown.has('decisions')).toBe(true)
+
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /▶ Which source\?/ })).toBeDefined()
+    // A waiting dialog's options are buttons in the pane too.
+    expect(await pane.find({ key: 'pick-ask-1#0-0' })).toMatchObject({ props: { label: 'Tool (Recommended)', hotkey: '1' } })
+    expect((await pane.find({ type: 'Text', text: '   ★ ' }))?.props.color).toBe('#7ee787')
+    expect(await pane.find({ type: 'Text', text: ' — extracted per turn' })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /all 2 of its questions from the same place/ })).toBeDefined()
+
+    // Answered in the dialog: the dialog's result stands.
+    answer()
+    expect(await call).toMatchObject({ result: { answers: {} } })
+    await clock.advance(1000)
+    expect(await band.find({ text: /0 open decisions/ })).toBeDefined()
+    expect(shown.has('decisions')).toBe(false)
+  })
+
+  // The engine's dialog, beneath: it never answers, and records being aborted.
+  const dialog = (on: On) => {
+    const seen = { aborted: false }
+    on('tool.call', { tool: 'AskUserQuestion' }, (_$, _e, next) => {
+      return new Promise(() => {
+        next.signal.addEventListener('abort', () => {
+          seen.aborted = true
+        })
+      })
+    })
+    return seen
+  }
+
+  test('a question answered in the pane ends the call with that answer and aborts the dialog', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    on('ui.toast', () => ({ value: undefined }))
+    on('ui.focus', () => ({}))
+    const beneath = dialog(on)
+    const call = $.tool.call({
+      tool: 'AskUserQuestion',
+      tool_use_id: 'ask-2',
+      questions: [
+        { question: 'Which way?', header: 'Way', options: [{ label: 'A', description: '' }, { label: 'B', description: '' }], multiSelect: false },
+        { question: 'Free text?', header: 'Free', options: [{ label: 'X', description: '' }, { label: 'Y', description: '' }], multiSelect: false },
+      ],
+    })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+
+    // A pick with an attached note takes the note along.
+    await pane.press({ key: 'note-ask-2#0' })
+    await pane.input({ key: 'note', text: 'because' })
+    await clock.settle()
+    expect(await pane.find({ key: 'pick-ask-2#0-1' })).toMatchObject({ props: { label: 'B + ✎ note' } })
+    await pane.press({ key: 'pick-ask-2#0-1' })
+    await clock.settle()
+    expect(await pane.find({ type: 'Text', text: /Which way\?/ })).toBeUndefined()
+
+    // The note field alone is the dialog's "Other".
+    await pane.press({ key: 'note-ask-2#1' })
+    await pane.input({ key: 'note', text: 'neither' })
+    await clock.settle()
+    expect(await pane.find({ key: 'send-ask-2#1' })).toMatchObject({ props: { label: '➤ Answer with the note' } })
+    await pane.press({ key: 'send-ask-2#1' })
+    await clock.settle()
+
+    expect(await call).toEqual({ result: expect.objectContaining({ answers: { 'Which way?': 'B (note: because)', 'Free text?': 'neither' } }) })
+    expect(beneath.aborted).toBe(true)
+  })
+
+  test('a multi-select question ticks options and answers with all of them', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    on('ui.toast', () => ({ value: undefined }))
+    dialog(on)
+    const call = $.tool.call({
+      tool: 'AskUserQuestion',
+      tool_use_id: 'ask-3',
+      questions: [
+        {
+          question: 'Which ones?',
+          header: 'Many',
+          options: [{ label: 'A', description: '' }, { label: 'B', description: '' }, { label: 'C', description: '' }],
+          multiSelect: true,
+        },
+      ],
+    })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+    await pane.press({ key: 'pick-ask-3#0-0' })
+    await pane.press({ key: 'pick-ask-3#0-2' })
+    expect(await pane.findAll({ type: 'Text', text: '   ☑ ' })).toHaveLength(2)
+    expect(await pane.find({ key: 'answer-ask-3#0' })).toMatchObject({ props: { label: '✔ Answer (2)', hotkey: 's' } })
+    await pane.press({ key: 'answer-ask-3#0' })
+
+    expect(await call).toEqual({ result: expect.objectContaining({ answers: { 'Which ones?': 'A, C' } }) })
+  })
+})
+
+describe('recorded decisions', () => {
+  test('the tool opens and closes them, and the pane shows options and the recommendation', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'AbovePrompt', props: BAND })
+
+    const opened = await $.tool.call({
+      tool: TOOL,
+      action: 'open',
+      decisions: [
+        {
+          id: 'scroll',
+          title: 'Scroll semantics?',
+          context: 'How the pane scrolls.',
+          options: [{ label: 'Viewport', note: 'from what is on screen' }, { label: 'Cursor' }],
+          recommendation: 'Viewport',
+        },
+      ],
+    })
+    await clock.settle()
+    // The engine holds a plugin tool's result to text or content blocks; an object fails the call.
+    expect(opened).toMatchObject({ result: 'Open decisions:\n- scroll: Scroll semantics?' })
+    expect(await band.find({ text: /1 open decision$/ })).toBeDefined()
+
+    for (const surface of SURFACES) {
+      const pane = await $.ui.mount({ plugin: PLUGIN, surface, component: 'Pane', requestId: 'decisions', props: PANE })
+      expect(await pane.find({ type: 'Text', text: / ◆ 1 open decision / })).toMatchObject({ props: { backgroundColor: '#ffb347' } })
+      expect(await pane.find({ key: 'pick-scroll-0' })).toMatchObject({ props: { label: 'Viewport', hotkey: '1' } })
+      expect(await pane.find({ key: 'pick-scroll-1' })).toMatchObject({ props: { label: 'Cursor', hotkey: '2' } })
+      expect((await pane.find({ type: 'Text', text: '   ★ ' }))?.props.color).toBe('#7ee787')
+      expect(await pane.find({ type: 'Text', text: ' — from what is on screen' })).toBeDefined()
+      expect(await pane.find({ type: 'Text', text: /Recommended: Viewport/ })).toBeDefined()
+      expect(await pane.find({ key: 'dismiss-scroll' })).toBeDefined()
+    }
+
+    expect(await $.tool.call({ tool: TOOL, action: 'close', ids: ['scroll'] })).toMatchObject({ result: 'No open decisions.' })
+    await clock.settle()
+    expect(await band.find({ text: /0 open decisions/ })).toBeDefined()
+  })
+
+  test('a malformed call is refused, and dismiss removes a decision', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    expect(await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ title: 'no id' }] })).toHaveProperty('deny')
+    expect(await $.tool.call({ tool: TOOL, action: 'nope' })).toHaveProperty('deny')
+
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }] })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+    await pane.press({ key: 'dismiss-x' })
+    await clock.settle()
+    expect(await pane.find({ type: 'Text', text: /No open decisions/ })).toBeDefined()
+  })
+
+  test('the badge opens the pane, Hide closes it, and a new decision shows it again', async ($, on) => {
+    const clock = mock.clock(on)
+    const shown = panes(on)
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(shown.has('decisions')).toBe(true)
+
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'Pane', requestId: 'decisions', props: PANE })
+    await pane.press({ key: 'hide' })
+    await clock.settle()
+    expect(shown.has('decisions')).toBe(false)
+
+    // An update of the same decision leaves it hidden.
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X, revised?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(shown.has('decisions')).toBe(false)
+
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: BAND })
+    expect(await band.find({ key: 'decisions' })).toMatchObject({ props: { label: '◆ 1 open decision', hotkey: 'd' } })
+    await band.press({ key: 'decisions' })
+    await clock.settle()
+    expect(shown.has('decisions')).toBe(true)
+
+    await pane.press({ key: 'hide' })
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'y', title: 'Y?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(shown.has('decisions')).toBe(true)
+  })
+
+  test('the badge places a pane the engine kept open but undrawn', async ($, on) => {
+    const clock = mock.clock(on)
+    on('ui.toast', () => ({ value: undefined }))
+    // Unasked, the engine keeps the pane open but unplaced on a narrow window; a press places it.
+    const open = new Map<string, boolean>()
+    const opens: string[] = []
+    on('ui.panes', () => ({
+      value: [...open].map(([id, isPlaced]) => ({ id, title: id, isShown: isPlaced, isFocused: false, isPlaced })),
+    }))
+    on('ui.open', (_$, e) => {
+      const isPlaced = opens.length > 0
+      opens.push(e.id)
+      open.set(e.id, isPlaced)
+      return { value: isPlaced ? { isPlaced: true as const } : { isPlaced: false as const, reason: 'narrow window' } }
+    })
+    on('ui.close', (_$, e) => {
+      open.delete(e.id)
+      return { value: undefined }
+    })
+
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(open.get('decisions')).toBe(false)
+    // Another decision does not open it a second time on its own.
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'y', title: 'Y?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(opens).toHaveLength(1)
+
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'AbovePrompt', props: BAND })
+    await band.press({ key: 'decisions' })
+    await clock.settle()
+    expect(opens).toHaveLength(2)
+    expect(open.get('decisions')).toBe(true)
+  })
+
+  test('a pane minimized to a widget on the desktop app draws a glance, and the badge brings it back', async ($, on) => {
+    const clock = mock.clock(on)
+    const calls: string[] = []
+    const shown = panes(on, calls)
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.', options: [{ label: 'a' }] }, { id: 'y', title: 'Y?', context: 'Why it matters.' }] })
+    await clock.settle()
+
+    const widget = await $.ui.mount({
+      plugin: PLUGIN,
+      surface: 'desktop',
+      component: 'Pane',
+      requestId: 'decisions',
+      props: { ...PANE, placement: 'widget' as const, anchoredEdges: ['bottom', 'right'] as const },
+    })
+    expect(await widget.find({ type: 'Text', text: '◆ 2 open decisions' })).toBeDefined()
+    expect(await widget.find({ type: 'Text', text: 'X?' })).toBeDefined()
+    expect(await widget.find({ type: 'Text', text: '+ 1 more' })).toBeDefined()
+    expect(await widget.find({ key: 'pick-x-0' })).toBeUndefined()
+
+    calls.length = 0
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: BAND })
+    await band.press({ key: 'decisions' })
+    await clock.settle()
+    expect(calls).toEqual(['close decisions', 'open decisions'])
+    expect(shown.has('decisions')).toBe(true)
+  })
+
+  test('the desktop app draws options as its own buttons, the recommended one as primary, without terminal hints', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    await $.tool.call({
+      tool: TOOL,
+      action: 'open',
+      decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.', options: [{ label: 'a' }, { label: 'b' }], recommendation: 'b' }, { id: 'y', title: 'Y?', context: 'Why it matters.' }],
+    })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'Pane', requestId: 'decisions', props: PANE })
+    expect((await pane.find({ key: 'pick-x-1' }))?.props).toMatchObject({ variant: 'primary' })
+    expect((await pane.find({ key: 'pick-x-0' }))?.props.plain).toBeUndefined()
+    expect(await pane.find({ key: 'next' })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: /1-9 picks/ })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: 'X?' })).toBeDefined()
+  })
+
+  test('a decision without a context is refused, and nothing of the call is recorded', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    const denied = await $.tool.call({
+      tool: TOOL,
+      action: 'open',
+      decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }, { id: 'y', title: 'Y?' }],
+    })
+    expect(String((denied as { deny?: unknown }).deny)).toContain('missing for: y')
+    await clock.settle()
+    expect(await $.tool.call({ tool: TOOL, action: 'close', ids: [] })).toMatchObject({ result: 'No open decisions.' })
+  })
+
+  test('the reply a decision was raised in is framed, and lights with the decision in the pane', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    engineDraws(on)
+    on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    const reply = { plugin: PLUGIN, surface: 'desktop' as const, component: 'AssistantMessage' as const, requestId: 'row-1' }
+    const props = { text: 'Which one?', isFirstOfReply: true }
+
+    await $.turn.start({ turnId: 't1', text: 'go' } as never)
+    const row = await $.ui.mount({ ...reply, props })
+    expect(await row.drawn()).toMatchObject({ type: 'engine' })
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }] })
+    await $.turn.complete({ turnId: 't1', reason: 'answer', durationMs: 1, answer: '', isAborted: false } as never)
+    await clock.settle()
+
+    // The row learned its decision at the turn's end and redraws framed.
+    const scope = 'decision:row-1'
+    expect(await row.drawn()).toMatchObject({ type: 'Box', props: { borderStyle: 'round' }, hover: { scope, borderColor: '#ffb347' } })
+    expect(await row.find({ type: 'Text', text: '◆ open decision' })).toBeDefined()
+
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'Pane', requestId: 'decisions', props: PANE })
+    // `find` leaves out `hover`: look for the title in the drawn tree.
+    type Drawn = { type?: string; children?: unknown[]; hover?: unknown }
+    const nodes = (node: unknown): Drawn[] =>
+      typeof node === 'object' && node !== null ? [node as Drawn, ...((node as Drawn).children ?? []).flatMap(nodes)] : []
+    const title = nodes(await pane.drawn()).find(node => node.type === 'Text' && node.children?.[0] === 'X?')
+    expect(title).toMatchObject({ hover: { scope, backgroundColor: '#ffb347' } })
+
+    await $.tool.call({ tool: TOOL, action: 'close', ids: ['x'] })
+    await clock.settle()
+    expect(await row.drawn()).toMatchObject({ type: 'engine' })
+  })
+})
+
+describe('robustness', () => {
+  test('a pick whose prompt is refused comes back with its note', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    const toasts: string[] = []
+    on('ui.toast', (_$, e) => {
+      toasts.push(String(e.text))
+      return { value: undefined }
+    })
+    on('ui.focus', () => ({}))
+    on('prompt.submit', () => ({ drop: 'blocked by a hook' }))
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.', options: [{ label: 'a' }] }] })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'Pane', requestId: 'decisions', props: PANE })
+    await pane.press({ key: 'note-x' })
+    await pane.input({ key: 'note', text: 'why' })
+    await pane.press({ key: 'pick-x-0' })
+    await clock.settle()
+    expect(toasts).toContain('Not sent: blocked by a hook')
+    expect(await pane.find({ key: 'pick-x-0' })).toMatchObject({ props: { label: 'a + ✎ note' } })
+
+    // A refused note stays ready instead of showing as sent.
+    await pane.press({ key: 'send-x' })
+    await clock.settle()
+    expect(await pane.find({ type: 'Text', text: '   ✎ ready: why' })).toBeDefined()
+  })
+
+  test('/clear drops what the cleared conversation left open and closes the pane', async ($, on) => {
+    const clock = mock.clock(on)
+    const shown = panes(on)
+    on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(shown.has('decisions')).toBe(true)
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: BAND })
+    await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+    await clock.settle()
+    expect(shown.has('decisions')).toBe(false)
+    expect(await band.find({ type: 'Text', text: '◆ 0 open decisions' })).toBeDefined()
+    expect(await band.find({ type: 'Text', text: '○ ready' })).toBeDefined()
+  })
+})
+
+describe('recommendation', () => {
+  const options = (...labels: string[]) => labels.map(label => ({ label }))
+
+  test('matches the named option exactly, or the longest label up to a word boundary', () => {
+    expect(recommendedIndex({ options: options('Viewport', 'Cursor'), recommendation: 'viewport' })).toBe(0)
+    expect(recommendedIndex({ options: options('Tool (Recommended)', 'Haiku'), recommendation: 'Tool (Recommended)' })).toBe(0)
+    expect(recommendedIndex({ options: options('Viewport', 'Cursor'), recommendation: 'Cursor, since it is simpler' })).toBe(1)
+    expect(recommendedIndex({ options: options('A', 'All of them'), recommendation: 'All of them' })).toBe(1)
+    expect(recommendedIndex({ options: options('A', 'B'), recommendation: 'All of them' })).toBe(-1)
+    expect(recommendedIndex({ options: options('Fix', 'Fix and test'), recommendation: 'Fix and test now' })).toBe(1)
+    expect(recommendedIndex({ options: options('A') })).toBe(-1)
+  })
+})
+
+describe('status', () => {
+  const base = { phase: 'ready' as const, isAsking: false, open: 0, agents: 0, tookMs: 0 }
+
+  test('says what the session is doing, a waiting question first', () => {
+    expect(describeStatus(base).label).toBe('ready')
+    expect(describeStatus({ ...base, phase: 'working', elapsedMs: 65_000 }).label).toBe('working 1:05')
+    expect(describeStatus({ ...base, phase: 'working', elapsedMs: 3_725_000 }).label).toBe('working 1:02:05')
+    expect(describeStatus({ ...base, phase: 'working', isAsking: true, open: 1 }).label).toBe('waiting for you: question')
+    expect(describeStatus({ ...base, phase: 'done', open: 2 }).label).toBe('waiting for you')
+    expect(describeStatus({ ...base, phase: 'done', tookMs: 130_000 }).label).toBe('done in 2:10')
+    expect(describeStatus({ ...base, phase: 'done', agents: 2 }).label).toBe('2 agents running')
+    expect(describeStatus({ ...base, phase: 'working', agents: 1 }).label).toBe('working · 1 agent running')
+    expect(describeStatus({ ...base, phase: 'aborted' }).label).toBe('interrupted')
+    expect(describeStatus({ ...base, phase: 'error' }).label).toBe('stopped by an error')
+    expect(describeStatus({ ...base, phase: 'refusal' }).label).toBe('refused')
+  })
+
+  test('the band follows the main turn with a running clock, and agents apart from it', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: BAND })
+    expect(await band.find({ type: 'Text', text: '○ ready' })).toBeDefined()
+
+    await $.turn.start({ turnId: 't1', text: 'go' } as never)
+    await clock.advance(65_000)
+    expect(await band.find({ type: 'Text', text: /^. working 1:05$/ })).toBeDefined()
+
+    await $.turn.start({ turnId: 'a1', text: '', agentId: 'sub-1' } as never)
+    expect(await band.find({ type: 'Text', text: /working 1:0\d · 1 agent running$/ })).toBeDefined()
+
+    await $.turn.complete({ turnId: 't1', reason: 'answer', durationMs: 70_000, answer: '', isAborted: false } as never)
+    expect(await band.find({ type: 'Text', text: '● 1 agent running' })).toBeDefined()
+    await $.turn.complete({ turnId: 'a1', agentId: 'sub-1', reason: 'answer', durationMs: 1, answer: '', isAborted: false } as never)
+    expect(await band.find({ type: 'Text', text: '✓ done in 1:10' })).toBeDefined()
+
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(await band.find({ type: 'Text', text: '● waiting for you' })).toBeDefined()
+
+    await $.turn.start({ turnId: 't2', text: 'stop' } as never)
+    await $.turn.complete({ turnId: 't2', reason: 'aborted', durationMs: 5, answer: '', isAborted: true } as never)
+    await $.tool.call({ tool: TOOL, action: 'close', ids: ['x'] })
+    await clock.settle()
+    expect(await band.find({ type: 'Text', text: '■ interrupted' })).toBeDefined()
+  })
+
+  test('an open dialog shows as a question waiting for the person', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    on('tool.call', { tool: 'AskUserQuestion' }, () => new Promise(() => undefined))
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'AbovePrompt', props: BAND })
+    void $.tool.call({
+      tool: 'AskUserQuestion',
+      tool_use_id: 'ask-9',
+      questions: [{ question: 'Q?', header: 'Q', options: [{ label: 'a', description: '' }], multiSelect: false }],
+    })
+    await clock.settle()
+    expect(await band.find({ type: 'Text', text: '? waiting for you: question' })).toBeDefined()
+  })
+})
+
+describe('notes on decisions', () => {
+  const twoDecisions = [
+    { id: 'x', title: 'X?', context: 'Why it matters.', options: [{ label: 'a' }] },
+    { id: 'y', title: 'Y?', context: 'Why it matters.', options: [{ label: 'b' }] },
+  ]
+
+  test('n writes a note on the selected decision and sends it into the session as the person', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    const sent: { text: string; asUser?: true }[] = []
+    on('prompt.submit', (_$, e) => {
+      sent.push({ text: e.text, asUser: e.origin.kind === 'plugin' ? e.origin.asUser : undefined })
+
+      return { text: e.text }
+    })
+    on('ui.focus', () => ({}))
+    on('ui.toast', () => ({ value: undefined }))
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: twoDecisions })
+    await clock.settle()
+
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+    expect(await pane.find({ key: 'note-x' })).toMatchObject({ props: { hotkey: 'n' } })
+    expect((await pane.find({ key: 'note-y' }))?.props.hotkey).toBeUndefined()
+
+    await pane.press({ key: 'next' })
+    expect((await pane.find({ key: 'note-x' }))?.props.hotkey).toBeUndefined()
+    expect(await pane.find({ key: 'note-y' })).toMatchObject({ props: { hotkey: 'n' } })
+
+    expect(await pane.find({ key: 'note' })).toBeUndefined()
+    await pane.press({ key: 'note-y' })
+    expect(await pane.find({ key: 'note' })).toBeDefined()
+
+    await pane.input({ key: 'note', text: 'Was kostet b?' })
+    await clock.settle()
+    // Enter attaches the note; nothing goes out until it is sent or a pick takes it.
+    expect(sent).toEqual([])
+    expect(await pane.find({ key: 'note' })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: '   ✎ ready: Was kostet b?' })).toBeDefined()
+    expect(await pane.find({ key: 'pick-y-0' })).toMatchObject({ props: { label: 'b + ✎ note' } })
+    await pane.press({ key: 'send-y' })
+    await clock.settle()
+    expect(sent).toEqual([{ text: 'Re decision "Y?" (y): Was kostet b?', asUser: true }])
+    expect(await pane.find({ type: 'Text', text: /ready:/ })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: /✎ Was kostet b\?/ })).toBeDefined()
+
+    // The model updating the decision keeps the note.
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'y', title: 'Y, revised?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(await pane.find({ type: 'Text', text: /✎ Was kostet b\?/ })).toBeDefined()
+  })
+
+  test('j/k move the selection, and only the selected decision\'s options carry digits', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: twoDecisions })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+
+    expect(await pane.find({ key: 'pick-x-0' })).toMatchObject({ props: { hotkey: '1' } })
+    expect((await pane.find({ key: 'pick-y-0' }))?.props.hotkey).toBeUndefined()
+    await pane.press({ key: 'next' })
+    expect((await pane.find({ key: 'pick-x-0' }))?.props.hotkey).toBeUndefined()
+    expect(await pane.find({ key: 'pick-y-0' })).toMatchObject({ props: { hotkey: '1' } })
+    expect(await pane.find({ type: 'Text', text: '▶ Y?' })).toBeDefined()
+    // Wraps around at either end.
+    await pane.press({ key: 'next' })
+    expect(await pane.find({ type: 'Text', text: '▶ X?' })).toBeDefined()
+    await pane.press({ key: 'prev' })
+    expect(await pane.find({ type: 'Text', text: '▶ Y?' })).toBeDefined()
+  })
+
+  test('picking an option sends it as the person\'s choice and closes the decision', async ($, on) => {
+    const clock = mock.clock(on)
+    const shown = panes(on)
+    const sent: { text: string; asUser?: true }[] = []
+    on('prompt.submit', (_$, e) => {
+      sent.push({ text: e.text, asUser: e.origin.kind === 'plugin' ? e.origin.asUser : undefined })
+
+      return { text: e.text }
+    })
+    on('ui.toast', () => ({ value: undefined }))
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: twoDecisions })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+
+    await pane.press({ key: 'pick-y-0' })
+    await clock.settle()
+    expect(sent).toEqual([{ text: 'Decided "Y?" (y): b', asUser: true }])
+    expect(await pane.find({ type: 'Text', text: /Y\?/ })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: /X\?/ })).toBeDefined()
+
+    await pane.press({ key: 'pick-x-0' })
+    await clock.settle()
+    expect(sent.at(-1)).toEqual({ text: 'Decided "X?" (x): a', asUser: true })
+    expect(shown.has('decisions')).toBe(false)
+  })
+
+  test('a pick takes the attached note along, and a note keeps its lines', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    const sent: string[] = []
+    const toasts: string[] = []
+    on('prompt.submit', (_$, e) => {
+      sent.push(e.text)
+
+      return { text: e.text }
+    })
+    on('ui.toast', (_$, e) => {
+      toasts.push(String(e.text))
+      return { value: undefined }
+    })
+    on('ui.focus', () => ({}))
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: twoDecisions })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+
+    await pane.press({ key: 'note-x' })
+    expect(await pane.find({ key: 'note' })).toMatchObject({ props: { rows: 3, submitLabel: 'attach' } })
+    await pane.input({ key: 'note', text: 'first\nsecond' })
+    await clock.settle()
+    expect(await pane.find({ type: 'Text', text: '   ✎ ready: first' })).toBeDefined()
+    // Editing shows the attached note in the field again.
+    await pane.press({ key: 'note-x' })
+    expect(await pane.find({ key: 'note' })).toMatchObject({ props: { value: 'first\nsecond' } })
+    await pane.input({ key: 'note', text: 'first\nsecond' })
+    await pane.press({ key: 'send-x' })
+    await clock.settle()
+    expect(sent).toEqual(['Re decision "X?" (x): first\nsecond'])
+    expect(toasts.at(-1)).toBe('Note sent, decision stays open.')
+    expect(await pane.find({ type: 'Text', text: '   ✎ first' })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: '     second' })).toBeDefined()
+
+    await pane.press({ key: 'note-y' })
+    await pane.input({ key: 'note', text: 'only if cheap' })
+    await clock.settle()
+    expect(await pane.find({ key: 'note-y' })).toMatchObject({ props: { label: '✎ Edit note' } })
+    await pane.press({ key: 'pick-y-0' })
+    await clock.settle()
+    expect(sent.at(-1)).toBe('Decided "Y?" (y): b\nNote: only if cheap')
+    expect(toasts.at(-1)).toBe('Sent: b + note')
+  })
+
+  test('while a turn runs the pane says a pick waits for its end, and a subagent\'s turn does not count', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    const toasts: string[] = []
+    on('ui.toast', (_$, e) => {
+      toasts.push(String(e.text))
+      return { value: undefined }
+    })
+    on('prompt.submit', (_$, e) => ({ text: e.text }))
+    on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: twoDecisions })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /Claude is working/ })).toBeUndefined()
+
+    await $.turn.start({ turnId: 'a1', text: '', agentId: 'sub-1' } as never)
+    expect(await pane.find({ type: 'Text', text: /Claude is working/ })).toBeUndefined()
+
+    await $.turn.start({ turnId: 't1', text: '' } as never)
+    expect(await pane.find({ type: 'Text', text: /⏳ Claude is working/ })).toBeDefined()
+    await pane.press({ key: 'pick-x-0' })
+    expect(toasts.at(-1)).toBe('Queued: a. Sent when the turn ends.')
+
+    // A subagent ending leaves the main turn running.
+    await $.turn.complete({ turnId: 'a1', agentId: 'sub-1', reason: 'answer', durationMs: 1, answer: '', isAborted: false } as never)
+    expect(await pane.find({ type: 'Text', text: /Claude is working/ })).toBeDefined()
+
+    await $.turn.complete({ turnId: 't1', reason: 'answer', durationMs: 1, answer: '', isAborted: false } as never)
+    expect(await pane.find({ type: 'Text', text: /Claude is working/ })).toBeUndefined()
+    await pane.press({ key: 'pick-y-0' })
+    expect(toasts.at(-1)).toBe('Sent: b')
+  })
+
+  test('an empty note cancels, and the mobile app draws no note field', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    const sent: string[] = []
+    on('prompt.submit', (_$, e) => {
+      sent.push(e.text)
+
+      return { text: e.text }
+    })
+    on('ui.focus', () => ({}))
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: twoDecisions })
+    await clock.settle()
+
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'decisions', props: PANE })
+    await pane.press({ key: 'note-x' })
+    await pane.input({ key: 'note', text: '   ' })
+    expect(sent).toEqual([])
+    expect(await pane.find({ key: 'note' })).toBeUndefined()
+
+    const phone = await $.ui.mount({ plugin: PLUGIN, surface: 'mobile', component: 'Pane', requestId: 'decisions', props: PANE })
+    expect(await phone.find({ key: 'note-x' })).toBeUndefined()
+  })
+
+  test('a sent note is drawn green like a typed prompt', async ($, on) => {
+    engineDraws(on)
+    const ui = await $.ui.mount({
+      plugin: PLUGIN,
+      surface: 'terminal',
+      component: 'UserMessage',
+      props: { text: 'Re decision', origin: { kind: 'plugin', name: 'chat-highlighter', asUser: true }, isExpanded: false },
+    })
+    expect((await ui.find({ type: 'Text', text: 'Re decision' }))?.props.color).toBe('green')
+  })
+})

@@ -1,0 +1,1179 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { Decision, DecisionOption, OpenDecisions, Phase } from '../types'
+
+type Rgb = readonly [number, number, number]
+
+const USER_GREEN = 'green'
+const ASK_YELLOW = '#fff2a8'
+const DECISION_AMBER = '#ffb347'
+const RECOMMEND_GREEN = '#7ee787'
+const WORK_BLUE = '#79c0ff'
+const ERROR_RED = '#ff7b72'
+const BADGE_FLASH: Rgb = [255, 220, 150]
+const BADGE_SETTLED: Rgb = [255, 179, 71]
+const GRAY_QUIET = 110
+const GRAY_DIM = 90
+const GRAY_FULL = 175
+
+const MAX_LINES = 40
+const FRAME_MS = 50
+const SHOW_MS = 260
+const HIDE_MS = 180
+const FLASH_MS = 700
+const TICK_MS = 1000
+const MAX_NOTES = 5
+const MAX_AGENTS = 50
+const NOTE_PREFIX = 'Re decision'
+const CHOICE_PREFIX = 'Decided'
+
+const PANE = 'decisions'
+const PANE_TITLE = 'Open decisions'
+const TOOL = 'mcp__chat-highlighter__decisions'
+
+// The state scan reads `plugin` and `key` as string literals, so no shared constant here.
+const showOutput = atom({ plugin: 'chat-highlighter', key: 'showOutput' } as const, false)
+const reveal = atom({ plugin: 'chat-highlighter', key: 'reveal' } as const, 0)
+const pulse = atom({ plugin: 'chat-highlighter', key: 'pulse' } as const, 0)
+const decisions = atom({ plugin: 'chat-highlighter', key: 'decisions' } as const, {})
+const panelWanted = atom({ plugin: 'chat-highlighter', key: 'panelWanted' } as const, true)
+const selected = atom({ plugin: 'chat-highlighter', key: 'selected' } as const, '')
+const noting = atom({ plugin: 'chat-highlighter', key: 'noting' } as const, '')
+const staged = atom({ plugin: 'chat-highlighter', key: 'staged' } as const, {})
+const ticked = atom({ plugin: 'chat-highlighter', key: 'ticked' } as const, {})
+const phase = atom({ plugin: 'chat-highlighter', key: 'phase' } as const, 'ready')
+const since = atom({ plugin: 'chat-highlighter', key: 'since' } as const, 0)
+const tick = atom({ plugin: 'chat-highlighter', key: 'tick' } as const, 0)
+const took = atom({ plugin: 'chat-highlighter', key: 'took' } as const, 0)
+const agents = atom({ plugin: 'chat-highlighter', key: 'agents' } as const, [])
+
+const NOTE_ROWS = 3
+
+const TOOL_DESCRIPTION = [
+  'Track the decisions you leave to the user, shown to them in an "Open decisions" pane.',
+  'Call action "open" whenever a reply ends with a decision for the user: a question in prose,',
+  'a choice between options, or a confirmation you wait for before acting. Give each a short',
+  'stable id, a one-line title in the conversation language, a context, the options with a note each,',
+  'and your recommendation (the label of the recommended option). Opening an id again updates it.',
+  'The pane is read apart from the chat, often later: the title is a full question that names its',
+  'subject (the feature, file or page, not an abbreviation, ticket number alone, "it" or "variant B"),',
+  'the context says in one or two sentences what the decision is about and what depends on it, and',
+  'each option note says what picking it does.',
+  'Call action "close" with the ids once the user has decided or the decision became moot.',
+  'Questions asked through AskUserQuestion are tracked automatically; do not record them.',
+].join(' ')
+
+const GUIDE = [
+  '# Open decisions',
+  `When a reply leaves a decision to the user, record it with ${TOOL} (action "open", with a context,`,
+  'options and your recommendation) in the same turn, and close it (action "close") as soon as the user',
+  'has decided. The tool result lists what is still open.',
+  'Write each decision so it reads on its own, without the chat: a title that is a full question naming',
+  'its subject (no bare abbreviations or ticket numbers, no "this" or "variant B"), a context of one or',
+  'two sentences on what it is about and what depends on it, and option notes on what each choice does.',
+  `A message starting with "${NOTE_PREFIX}" is the user's note or follow-up question on that open decision:`,
+  'answer it in prose, keep the decision open unless the note settles it, and open it again with the',
+  'same id when its options or recommendation change.',
+  `A message starting with "${CHOICE_PREFIX}" is the user's choice of one option, picked in the pane; the`,
+  'decision is closed already. Act on the choice. A "Note:" part after it is the user\'s note on that',
+  'choice and belongs to it.',
+].join('\n')
+
+type Animated = 'reveal' | 'pulse'
+
+const ease = (t: number) => (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2)
+
+const hex = (n: number) => Math.round(n).toString(16).padStart(2, '0')
+const gray = (level: number) => `#${hex(level)}${hex(level)}${hex(level)}`
+const mix = ([r1, g1, b1]: Rgb, [r2, g2, b2]: Rgb, t: number) =>
+  `#${hex(r1 + (r2 - r1) * t)}${hex(g1 + (g2 - g1) * t)}${hex(b1 + (b2 - b1) * t)}`
+
+const ANSI = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+// Output shapes differ per tool: Bash has stdout/stderr, Read a file record, MCP tools text.
+const toText = (output: unknown): string => {
+  if (typeof output === 'string') return output
+  if (typeof output === 'object' && output !== null) {
+    const record = output as Record<string, unknown>
+    const parts = ['stdout', 'stderr', 'content', 'text', 'output']
+      .map(key => record[key])
+      .filter((value): value is string => typeof value === 'string' && value !== '')
+    if (parts.length > 0) return parts.join('\n')
+    const file = record.file as { content?: unknown } | undefined
+    if (typeof file?.content === 'string') return file.content
+  }
+  try {
+    return JSON.stringify(output, null, 2) ?? ''
+  } catch {
+    return String(output)
+  }
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+const bareLabel = (label: string) => label.replace(/\s*\(recommended\)\s*$/i, '').trim()
+
+// The recommended option: the one whose label the recommendation names exactly, else the
+// longest label the recommendation starts with up to a word boundary ("Viewport, since …"),
+// so a short label ("A") never matches a recommendation that merely begins with its letter.
+export const recommendedIndex = (decision: Pick<Decision, 'options' | 'recommendation'>): number => {
+  const wanted = bareLabel(decision.recommendation ?? '').toLowerCase()
+  if (wanted === '') return -1
+  const labels = decision.options.map(option => bareLabel(option.label).toLowerCase())
+  const exact = labels.indexOf(wanted)
+  if (exact >= 0) return exact
+
+  let best = -1
+  labels.forEach((label, n) => {
+    const isPrefix = label !== '' && wanted.startsWith(label) && !/[\p{L}\p{N}]/u.test(wanted.charAt(label.length))
+    if (isPrefix && (best < 0 || label.length > (labels[best]?.length ?? 0))) best = n
+  })
+
+  return best
+}
+
+const clockText = (ms: number) => {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = String(total % 60).padStart(2, '0')
+
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`
+}
+
+const SPIN = ['◐', '◓', '◑', '◒'] as const
+
+export type StatusInput = {
+  phase: Phase
+  /** An AskUserQuestion dialog waits for the person. */
+  isAsking: boolean
+  /** Open decisions, recorded or asked. */
+  open: number
+  /** Subagent or teammate turns running. */
+  agents: number
+  /** How long the running main turn has taken so far; undefined: do not show a time. */
+  elapsedMs?: number
+  /** How long the last main turn took; 0: unknown. */
+  tookMs: number
+}
+
+export type Status = { icon: string; label: string; color: string }
+
+// What the session is doing, as one short line: a waiting dialog first (the turn is
+// blocked on the person), then a running turn, then what the person owes after one.
+export const describeStatus = (s: StatusInput): Status => {
+  const others = s.agents > 0 ? ` · ${plural(s.agents, 'agent')} running` : ''
+  if (s.isAsking) return { icon: '?', label: `waiting for you: question${others}`, color: ASK_YELLOW }
+  if (s.phase === 'working') {
+    const spin = s.elapsedMs === undefined ? '●' : (SPIN[Math.floor(s.elapsedMs / TICK_MS) % SPIN.length] ?? '●')
+    const time = s.elapsedMs === undefined ? '' : ` ${clockText(s.elapsedMs)}`
+    return { icon: spin, label: `working${time}${others}`, color: WORK_BLUE }
+  }
+  if (s.open > 0) return { icon: '●', label: `waiting for you${others}`, color: DECISION_AMBER }
+  if (s.agents > 0) return { icon: '●', label: `${plural(s.agents, 'agent')} running`, color: WORK_BLUE }
+  switch (s.phase) {
+    case 'done':
+      return { icon: '✓', label: s.tookMs > 0 ? `done in ${clockText(s.tookMs)}` : 'done', color: RECOMMEND_GREEN }
+    case 'aborted':
+      return { icon: '■', label: 'interrupted', color: gray(GRAY_FULL) }
+    case 'error':
+      return { icon: '✕', label: 'stopped by an error', color: ERROR_RED }
+    case 'refusal':
+      return { icon: '✕', label: 'refused', color: ERROR_RED }
+    default:
+      return { icon: '○', label: 'ready', color: gray(GRAY_QUIET) }
+  }
+}
+
+const timers = new Map<Animated, () => void>()
+
+// The state scan wants each read and update to name its atom statically.
+const readAnimated = ($: EngineInterface, name: Animated) =>
+  name === 'reveal' ? read($, reveal) : read($, pulse)
+const writeAnimated = ($: EngineInterface, name: Animated, value: number) =>
+  name === 'reveal' ? update($, reveal, () => value) : update($, pulse, () => value)
+
+// Terminals draw in cells, so "smooth" is a few eased steps; a newer animation of
+// the same value replaces the running one and continues from where it stands.
+const animate = async ($: EngineInterface, name: Animated, to: number, ms: number) => {
+  timers.get(name)?.()
+  timers.delete(name)
+  const from = await readAnimated($, name)
+  if (from === to) return
+
+  const steps = Math.max(1, Math.round(ms / FRAME_MS))
+  let step = 0
+  const timer = $.clock.every(FRAME_MS, async () => {
+    step += 1
+    const next = step >= steps ? to : from + (to - from) * ease(step / steps)
+    try {
+      await writeAnimated($, name, next)
+    } finally {
+      if (step >= steps) {
+        timer.cancel()
+        timers.delete(name)
+      }
+    }
+  })
+  timers.set(name, () => timer.cancel())
+}
+
+const flash = async ($: EngineInterface) => {
+  await writeAnimated($, 'pulse', 1)
+  await animate($, 'pulse', 0, FLASH_MS)
+}
+
+const toggleOutput = async ($: EngineInterface) => {
+  const isOn = !(await read($, showOutput))
+  await update($, showOutput, () => isOn)
+  await animate($, 'reveal', isOn ? 1 : 0, isOn ? SHOW_MS : HIDE_MS)
+}
+
+const toast = ($: EngineInterface, text: string) => void $.ui.toast(text)
+
+const log = ($: EngineInterface, what: string, error: unknown) => {
+  try {
+    $.ui.log(`chat-highlighter: ${what}: ${errorText(error)}`)
+  } catch {
+    // nothing left to tell it to
+  }
+}
+
+const scrollTo = async ($: EngineInterface, id: string, block: 'start' | 'center' | 'end') => {
+  try {
+    const res = await $.ui.scroll({ to: { requestId: id }, block })
+    if (res.deny === undefined) return true
+    toast($, `Cannot scroll: ${res.deny}`)
+  } catch (error) {
+    toast($, `Cannot scroll: ${errorText(error)}`)
+  }
+
+  return false
+}
+
+// One hover group per transcript row: the pane's decisions and the row they were raised in light together.
+const hoverScope = (anchor: string) => `decision:${anchor}`.slice(0, 64)
+
+// The seat each surface last drew the pane in: the desktop app may minimize it to a widget.
+const seats = new Map<string, string>()
+
+const isPaneOpen = async ($: EngineInterface) => (await $.ui.panes()).some(pane => pane.id === PANE)
+
+// Unasked, the engine places a pane only on a wide enough window (144 columns, 110 for a pane
+// the person opened before and has not closed by hand) and otherwise keeps it open but undrawn.
+// So this only opens what is not open yet: what the person asks for goes through showPane.
+// A pane that cannot be opened or closed never fails the tool call or dialog that changed the count.
+const syncPane = async ($: EngineInterface, before: number, isAdded: boolean) => {
+  try {
+    if (isAdded) await update($, panelWanted, () => true)
+    const count = Object.keys(await read($, decisions)).length
+    const isWanted = await read($, panelWanted)
+    const isOpen = await isPaneOpen($)
+    if (count > 0 && isWanted && !isOpen) await $.ui.open({ id: PANE, title: PANE_TITLE })
+    if (count === 0 && before > 0 && isOpen) await $.ui.close({ id: PANE })
+  } catch (error) {
+    log($, 'decisions pane', error)
+  }
+}
+
+// The person asked for the pane (the band's badge): an open from their press is placed at
+// any width, so this opens it again even when it is open already, to place an undrawn one.
+// A pane the desktop app minimized to a widget is closed first so it comes back full.
+const showPane = async ($: EngineInterface, surface: string) => {
+  await update($, panelWanted, () => true)
+  try {
+    if (seats.get(surface) === 'widget' && (await isPaneOpen($))) await $.ui.close({ id: PANE })
+    const opened = await $.ui.open({ id: PANE, title: PANE_TITLE })
+    if (!opened.isPlaced) toast($, `The decisions pane is not shown: ${opened.reason}`)
+  } catch (error) {
+    toast($, `Cannot open the decisions pane: ${errorText(error)}`)
+  }
+}
+
+const hidePane = async ($: EngineInterface) => {
+  await update($, panelWanted, () => false)
+  try {
+    await $.ui.close({ id: PANE })
+  } catch (error) {
+    toast($, `Cannot close the decisions pane: ${errorText(error)}`)
+  }
+}
+
+const changeDecisions = async ($: EngineInterface, change: (open: OpenDecisions) => OpenDecisions) => {
+  const was = await read($, decisions)
+  await update($, decisions, change)
+  const now = await read($, decisions)
+  const before = Object.keys(was).length
+  const isAdded = Object.keys(now).some(id => !(id in was))
+  if (Object.keys(now).length !== before) await flash($)
+  await syncPane($, before, isAdded)
+}
+
+const removeDecisions = (ids: readonly string[]) => (open: OpenDecisions) =>
+  Object.fromEntries(Object.entries(open).filter(([id]) => !ids.includes(id)))
+
+// j/k move the selection through the open decisions, wrapping at either end.
+const moveSelection = async ($: EngineInterface, by: 1 | -1) => {
+  const ids = Object.keys(await read($, decisions))
+  if (ids.length === 0) return
+  const chosen = await read($, selected)
+  const at = Math.max(0, ids.indexOf(chosen))
+  const next = ids[(at + by + ids.length) % ids.length] ?? ''
+  await update($, selected, () => next)
+}
+
+// A plugin's prompt enters once the session is idle, so a press never waits for it: the
+// wait would run the press past its budget and swallow the toast saying what was sent.
+// `onSent` runs once the prompt went in, `onDropped` when it was refused, so a pick or note
+// that never reached the session is not lost.
+// `consent` names the person's press the prompt answers: without it the turn counts as the
+// plugin's, not theirs, and the app refuses what needs the person's own turn (a new session).
+const send = (
+  $: EngineInterface,
+  text: string,
+  consent: string,
+  onSent: () => Promise<unknown>,
+  onDropped: () => Promise<unknown>,
+) => {
+  const dropped = (why: string) => {
+    toast($, `Not sent: ${why}`)
+    onDropped().catch(error => log($, 'restore after a dropped prompt', error))
+  }
+  $.prompt.submit({ text, asUser: true, consent }).then(
+    sent => {
+      if (sent.drop !== undefined) return dropped(sent.drop)
+      onSent().catch(error => log($, 'after a sent prompt', error))
+    },
+    (error: unknown) => dropped(errorText(error)),
+  )
+}
+
+const withNote = (answer: string, note: string) =>
+  note === '' ? answer : answer === '' ? note : `${answer} (note: ${note})`
+
+// Enter in the note field attaches the note, nothing is sent yet: the person then sends it
+// alone or picks an option, which takes it along. Typing itself is not followed, so what
+// goes out is always a note the pane showed as ready.
+const stage = async ($: EngineInterface, id: string, value: string) => {
+  const note = value.trim()
+  await update($, noting, () => '')
+  await update($, staged, current => {
+    const { [id]: _dropped, ...rest } = current
+    return note === '' ? rest : { ...rest, [id]: note }
+  })
+}
+
+const takeStaged = async ($: EngineInterface, id: string) => {
+  const note = (await read($, staged))[id] ?? ''
+  await update($, staged, current => Object.fromEntries(Object.entries(current).filter(([one]) => one !== id)))
+  if ((await read($, noting)) === id) await update($, noting, () => '')
+
+  return note
+}
+
+// An open AskUserQuestion call the pane may answer in the dialog's place: its questions
+// in order, the answers given here so far by index, and how to hand them to the call.
+type Asking = { questions: readonly string[]; answers: Map<number, string>; finish: (answers: Record<string, string>) => void }
+const asking = new Map<string, Asking>()
+
+// A dialog question answered here leaves the pane; once every question of its call has an
+// answer, the call ends with them and the dialog closes. A call with several questions
+// takes all its answers from one place: the pane or the dialog.
+const answerAsk = async ($: EngineInterface, decision: Decision, answer: string) => {
+  const call = decision.call === undefined ? undefined : asking.get(decision.call)
+  const at = Number(decision.id.slice(decision.id.lastIndexOf('#') + 1))
+  if (call === undefined || !Number.isInteger(at)) return toast($, 'This dialog is closed already.')
+  call.answers.set(at, answer)
+  await update($, ticked, current => Object.fromEntries(Object.entries(current).filter(([id]) => id !== decision.id)))
+  await changeDecisions($, removeDecisions([decision.id]))
+  const left = call.questions.length - call.answers.size
+  if (left > 0) return toast($, `Answered: ${answer}. ${plural(left, 'more question')} of this dialog to go.`)
+  call.finish(Object.fromEntries(call.questions.map((question, n) => [question, call.answers.get(n) ?? ''])))
+  toast($, `Answered: ${answer}`)
+}
+
+const toggleTick = async ($: EngineInterface, decision: Decision, label: string) => {
+  await update($, ticked, current => {
+    const now = current[decision.id] ?? []
+    return { ...current, [decision.id]: now.includes(label) ? now.filter(one => one !== label) : [...now, label] }
+  })
+}
+
+const isWorking = async ($: EngineInterface) => (await read($, phase)) === 'working'
+
+// Picking an option answers the decision, with the ready note as its note:
+// a recorded one goes into the session as the person's choice, a dialog question to its
+// call. Either leaves the pane at once. On a multi-select question a pick ticks.
+const choose = async ($: EngineInterface, decision: Decision, option: DecisionOption) => {
+  if (decision.source === 'ask' && decision.multiSelect) return toggleTick($, decision, option.label)
+  const note = await takeStaged($, decision.id)
+  if (decision.source === 'ask') return answerAsk($, decision, withNote(option.label, note))
+
+  const label = bareLabel(option.label)
+  await changeDecisions($, removeDecisions([decision.id]))
+  // A pick whose prompt is refused comes back, with its note ready again.
+  const restore = async () => {
+    await changeDecisions($, open => (decision.id in open ? open : { ...open, [decision.id]: decision }))
+    if (note !== '') await update($, staged, current => (decision.id in current ? current : { ...current, [decision.id]: note }))
+  }
+  send(
+    $,
+    `${CHOICE_PREFIX} "${decision.title}" (${decision.id}): ${label}${note === '' ? '' : `\nNote: ${note}`}`,
+    `The user picked "${label}"${note === '' ? '' : ' with a note'} for "${decision.title}" in the Open decisions pane`,
+    async () => undefined,
+    restore,
+  )
+  const what = note === '' ? label : `${label} + note`
+  toast($, (await isWorking($)) ? `Queued: ${what}. Sent when the turn ends.` : `Sent: ${what}`)
+}
+
+const answerTicked = async ($: EngineInterface, decision: Decision) => {
+  const labels = (await read($, ticked))[decision.id] ?? []
+  const note = await takeStaged($, decision.id)
+  if (labels.length === 0 && note === '') return toast($, 'Tick an option or write a note first.')
+  await answerAsk($, decision, withNote(labels.join(', '), note))
+}
+
+const startNote = async ($: EngineInterface, id: string) => {
+  await update($, selected, () => id)
+  await update($, noting, () => id)
+  try {
+    await $.ui.focus({ requestId: PANE, key: 'note' })
+  } catch {
+    // autoFocus takes over when the pane takes the keyboard next
+  }
+}
+
+// A ready note sent alone. On a recorded decision it goes back into the session as the
+// person's own words, and the answer comes in the transcript; the decision stays open and
+// keeps the note. On a dialog question it is the answer: the ticked options with the note,
+// or the note alone as the dialog's own "Other" would take it.
+const sendNote = async ($: EngineInterface, decision: Decision) => {
+  if (decision.source === 'ask') return answerTicked($, decision)
+  const note = await takeStaged($, decision.id)
+  if (note === '') return
+  // The note joins the decision's sent notes once it went in; refused, it is ready again.
+  const keep = () =>
+    update($, decisions, open => {
+      const current = open[decision.id]
+      if (current === undefined) return open
+      return { ...open, [decision.id]: { ...current, notes: [...(current.notes ?? []), note].slice(-MAX_NOTES) } }
+    })
+  const restore = () => update($, staged, current => (decision.id in current ? current : { ...current, [decision.id]: note }))
+  send(
+    $,
+    `${NOTE_PREFIX} "${decision.title}" (${decision.id}): ${note}`,
+    `The user sent a note on "${decision.title}" from the Open decisions pane`,
+    keep,
+    restore,
+  )
+  toast($, (await isWorking($)) ? 'Note queued, decision stays open. Sent when the turn ends.' : 'Note sent, decision stays open.')
+}
+
+// A note keeps its line breaks; each line is drawn under the one before it.
+const noteLines = (note: string) => note.split('\n').map((line, n) => `   ${n === 0 ? '✎' : ' '} ${line}`)
+
+const text = (value: unknown, max: number) =>
+  typeof value === 'string' && value.trim() !== '' ? value.trim().slice(0, max) : undefined
+
+// The model's input is untrusted shape-wise: keep what reads as a decision, drop the rest.
+const toDecision = (raw: unknown): Decision | undefined => {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const record = raw as Record<string, unknown>
+  const id = text(record.id, 64)
+  const title = text(record.title, 200)
+  if (id === undefined || title === undefined) return undefined
+  const options = (Array.isArray(record.options) ? record.options : [])
+    .map((option): DecisionOption | undefined => {
+      const one = (typeof option === 'string' ? { label: option } : option) as Record<string, unknown> | null
+      const label = text(one?.label, 120)
+      const note = text(one?.note ?? one?.description, 300)
+
+      return label === undefined ? undefined : note === undefined ? { label } : { label, note }
+    })
+    .filter((option): option is DecisionOption => option !== undefined)
+    .slice(0, 8)
+  const context = text(record.context, 500)
+  const recommendation = text(record.recommendation, 200)
+
+  return {
+    id,
+    title,
+    options,
+    source: 'tool',
+    ...(context === undefined ? {} : { context }),
+    ...(recommendation === undefined ? {} : { recommendation }),
+  }
+}
+
+// The newest assistant row: a recorded decision without a row learns it at its turn's end.
+// Only a row's first drawing counts; a redraw of an old row (a scroll, a resize) is no newer.
+let lastRow: string | undefined
+const seenRows = new Set<string>()
+const MAX_ROWS = 1000
+// Mirrors `phase === 'working'` without a state read, which would subscribe every row drawing.
+let isTurnRunning = false
+
+// While the main turn runs, the band's clock ticks once a second. Timers stop at a hot
+// reload, so session.start starts it again for a turn still running.
+// Each start or stop moves `generation` on, so a start overtaken during its awaits never
+// leaves a timer behind.
+let ticker: { cancel: () => void } | undefined
+let generation = 0
+
+const stopTicker = () => {
+  generation += 1
+  ticker?.cancel()
+  ticker = undefined
+}
+
+const startTicker = async ($: EngineInterface) => {
+  stopTicker()
+  const mine = generation
+  const now = await $.clock.now()
+  if (mine !== generation) return
+  await update($, tick, () => now)
+  if (mine !== generation) return
+  ticker = $.clock.every(TICK_MS, async () => {
+    const at = await $.clock.now()
+    await update($, tick, () => at)
+  })
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    try {
+      await $.tool.register({
+        name: 'decisions',
+        description: TOOL_DESCRIPTION,
+        isDeferred: false,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['open', 'close'] },
+            decisions: {
+              type: 'array',
+              description: 'For "open": the decisions to add or update.',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string', description: 'Short stable id, e.g. "scroll-semantics".' },
+                  title: {
+                    type: 'string',
+                    description: 'One line: the question the user decides, naming its subject; readable without the chat.',
+                  },
+                  context: {
+                    type: 'string',
+                    description: 'One or two sentences: what the decision is about and what depends on it.',
+                  },
+                  options: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        label: { type: 'string' },
+                        note: { type: 'string', description: 'What picking this option does.' },
+                      },
+                      required: ['label'],
+                    },
+                  },
+                  recommendation: { type: 'string', description: 'The label of the option you recommend.' },
+                },
+                required: ['id', 'title', 'context'],
+              },
+            },
+            ids: { type: 'array', items: { type: 'string' }, description: 'For "close": the ids decided.' },
+          },
+          required: ['action'],
+        },
+      })
+    } catch (error) {
+      log($, 'decisions tool', error)
+    }
+    await syncPane($, 0, false)
+    try {
+      // Timers stop at a hot reload: settle what an animation left halfway, restart the clock.
+      const isShown = await read($, showOutput)
+      await update($, reveal, () => (isShown ? 1 : 0))
+      await update($, pulse, () => 0)
+      isTurnRunning = (await read($, phase)) === 'working'
+      if (isTurnRunning) await startTicker($)
+    } catch (error) {
+      log($, 'status clock', error)
+    }
+
+    return next(e)
+  })
+
+  // /clear ends the conversation without a new session.start: what it left open belongs to
+  // it, and the new conversation's model could never close it.
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') {
+      try {
+        stopTicker()
+        isTurnRunning = false
+        asking.clear()
+        seenRows.clear()
+        lastRow = undefined
+        await update($, decisions, () => ({}))
+        await update($, staged, () => ({}))
+        await update($, ticked, () => ({}))
+        await update($, noting, () => '')
+        await update($, selected, () => '')
+        await update($, agents, () => [])
+        await update($, phase, () => 'ready')
+        await update($, panelWanted, () => true)
+        if (await isPaneOpen($)) await $.ui.close({ id: PANE })
+      } catch (error) {
+        log($, 'clear', error)
+      }
+    }
+
+    return next(e)
+  })
+
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+
+    return { sections: [...composed.sections, { id: 'chat-highlighter:decisions', text: GUIDE, scope: 'session' }] }
+  })
+
+  on('tool.call', { tool: TOOL }, async ($, e) => {
+    const input = e as unknown as { action?: unknown; decisions?: unknown; ids?: unknown }
+    if (input.action === 'open') {
+      const added = (Array.isArray(input.decisions) ? input.decisions : [])
+        .map(toDecision)
+        .filter((decision): decision is Decision => decision !== undefined)
+      if (added.length === 0) return { deny: 'Give "decisions" as a list of { id, title, context, options?, recommendation? }.' }
+      const bare = added.filter(decision => decision.context === undefined).map(decision => decision.id)
+      if (bare.length > 0) {
+        return {
+          deny: `Each decision needs a "context" (what it is about and what depends on it); missing for: ${bare.join(', ')}. Nothing was recorded.`,
+        }
+      }
+      await changeDecisions($, open => {
+        const nextOpen = { ...open }
+        for (const decision of added) {
+          const before = open[decision.id]
+          nextOpen[decision.id] = {
+            ...decision,
+            ...(before?.anchor === undefined ? {} : { anchor: before.anchor }),
+            ...(before?.notes === undefined ? {} : { notes: before.notes }),
+          }
+        }
+        return nextOpen
+      })
+    } else if (input.action === 'close') {
+      const ids = (Array.isArray(input.ids) ? input.ids : []).filter((id): id is string => typeof id === 'string')
+      await changeDecisions($, removeDecisions(ids))
+    } else {
+      return { deny: 'action must be "open" or "close".' }
+    }
+    const open = Object.values(await read($, decisions))
+
+    // A plugin tool's result is text (or content blocks) for the model, never an object.
+    const listed = open.map(({ id, title }) => `- ${id}: ${title}`).join('\n')
+
+    return { result: open.length === 0 ? 'No open decisions.' : `Open decisions:\n${listed}` }
+  }).catch((_$, e) => ({
+    deny: `The decisions pane failed (${String((e as { action?: unknown }).action)}); ask the user in prose instead.`,
+  }))
+
+  on('ui.close', async ($, e, next) => {
+    if (e.id === PANE && e.origin.kind === 'person') {
+      try {
+        await update($, panelWanted, () => false)
+      } catch (error) {
+        log($, 'decisions pane', error)
+      }
+    }
+
+    return next(e)
+  })
+
+  on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
+    const { origin } = e.props
+    const isMine =
+      origin.kind === 'composer' || origin.kind === 'bridge' || (origin.kind === 'plugin' && origin.name === 'chat-highlighter')
+    if (e.props.isExpanded || !isMine) return next(e)
+
+    const { Box, Text } = $.ui.resolve(e)
+
+    return (
+      <Box>
+        <Text color={USER_GREEN} bold>
+          {'> '}
+        </Text>
+        <Text color={USER_GREEN}>{e.props.text}</Text>
+      </Box>
+    )
+  })
+
+  // A frame rather than a fill: a light fill under the dialog's own light text would be unreadable.
+  on('ui.render', { component: 'AskUserQuestion' }, async ($, e, next) => {
+    const dialog = await next(e)
+    const { Box, Text } = $.ui.resolve(e)
+
+    return (
+      <Box
+        flexDirection="column"
+        borderStyle="round"
+        borderColor={ASK_YELLOW}
+        paddingX={1}
+        hover={{ scope: hoverScope(e.requestId), borderColor: DECISION_AMBER }}
+      >
+        <Text color={ASK_YELLOW} bold>
+          Question for you
+        </Text>
+        {dialog}
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
+    // Failures stay in the engine's own drawing and stay visible.
+    if (e.props.isErrored) return next(e)
+
+    const progress = await read($, reveal)
+    const { Box, Text } = $.ui.resolve(e)
+    const output = toText(e.props.output).replace(ANSI, '').trimEnd()
+    const lines = output === '' ? [] : output.split('\n')
+
+    if (progress <= 0 || lines.length === 0) {
+      const what = lines.length === 0 ? 'empty' : plural(lines.length, 'line')
+
+      return (
+        <Box paddingLeft={2}>
+          <Text color={gray(GRAY_DIM)}>{`▸ ${e.props.tool} output hidden (${what})`}</Text>
+        </Box>
+      )
+    }
+
+    const room = Math.min(lines.length, MAX_LINES)
+    const visible = Math.max(1, Math.ceil(room * progress))
+    const tone = gray(GRAY_DIM + (GRAY_FULL - GRAY_DIM) * progress)
+    const rest = lines.length - visible
+
+    return (
+      <Box flexDirection="column" paddingLeft={2}>
+        {lines.slice(0, visible).map(line => (
+          <Text color={tone}>{line === '' ? ' ' : line}</Text>
+        ))}
+        {rest > 0 && progress >= 1 && <Text color={gray(GRAY_DIM)}>{`… +${plural(rest, 'more line')}`}</Text>}
+      </Box>
+    )
+  })
+
+  // Only rows first drawn while the main turn runs are its answer: an old row drawn for the
+  // first time after a reload or a scroll back, between turns, is not.
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    if (!seenRows.has(e.requestId) && isTurnRunning) {
+      seenRows.add(e.requestId)
+      lastRow = e.requestId
+      // A Set iterates in insertion order: drop the oldest past the cap.
+      for (const old of seenRows) {
+        if (seenRows.size <= MAX_ROWS) break
+        seenRows.delete(old)
+      }
+    }
+
+    // A row with an open recorded decision gets a quiet frame that lights while its decision
+    // is hovered in the pane. Reading `decisions` redraws the rows when it changes, which is rare.
+    const raised = Object.values(await read($, decisions)).filter(
+      decision => decision.source === 'tool' && decision.anchor === e.requestId,
+    )
+    if (raised.length === 0) return next(e)
+
+    const row = await next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const scope = hoverScope(e.requestId)
+
+    return (
+      <Box
+        flexDirection="column"
+        borderStyle="round"
+        borderColor={gray(GRAY_DIM)}
+        paddingX={1}
+        hover={{ scope, borderColor: DECISION_AMBER }}
+      >
+        <Text color={DECISION_AMBER} dimColor hover={{ scope, dimColor: false, bold: true }}>
+          {`◆ ${raised.length === 1 ? 'open decision' : plural(raised.length, 'open decision')}`}
+        </Text>
+        {row}
+      </Box>
+    )
+  })
+
+  // The dialog and the pane both take the answer, and the first one counts: a call ended
+  // here with the pane's answers, its dialog still up, aborts the dialog. The pane's
+  // bookkeeping never stands between the person and the dialog: if it fails, the dialog
+  // runs alone.
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    const id = e.tool_use_id
+    if (id === undefined) return next(e)
+    const questions = Array.isArray(e.questions) ? e.questions : []
+    const asked: Decision[] = questions.map((question, n) => {
+      const options = Array.isArray(question.options) ? question.options : []
+      const recommended = options.find(option => /\(recommended\)\s*$/i.test(String(option.label)))
+
+      return {
+        id: `${id}#${n}`,
+        title: String(question.question),
+        options: options.map(option => ({ label: String(option.label), ...(option.description ? { note: String(option.description) } : {}) })),
+        source: 'ask',
+        anchor: id,
+        call: id,
+        ...(question.multiSelect ? { multiSelect: true } : {}),
+        ...(recommended === undefined ? {} : { recommendation: recommended.label }),
+      }
+    })
+    let finish: (answers: Record<string, string>) => void = () => undefined
+    const inPane = new Promise<Record<string, string>>(resolve => {
+      finish = resolve
+    })
+    const ids = asked.map(decision => decision.id)
+    let isClosed = false
+    const close = async () => {
+      if (isClosed) return
+      isClosed = true
+      asking.delete(id)
+      try {
+        await update($, staged, current => Object.fromEntries(Object.entries(current).filter(([one]) => !ids.includes(one))))
+        await update($, ticked, current => Object.fromEntries(Object.entries(current).filter(([one]) => !ids.includes(one))))
+        await changeDecisions($, removeDecisions(ids))
+      } catch {
+        // the session may be ending
+      }
+    }
+
+    try {
+      asking.set(id, { questions: questions.map(question => String(question.question)), answers: new Map(), finish })
+      await changeDecisions($, open => ({ ...open, ...Object.fromEntries(asked.map(one => [one.id, one])) }))
+      next.signal.addEventListener('abort', () => void close())
+    } catch (error) {
+      log($, 'question', error)
+      await close()
+      return next(e)
+    }
+
+    try {
+      const inDialog = next(e)
+      const first = await Promise.race([
+        inDialog.then(result => ({ result })),
+        inPane.then(answers => ({ answers })),
+      ])
+      if ('result' in first) return first.result
+      // The aborted dialog's own end is of no interest any more.
+      inDialog.catch(() => undefined)
+
+      return { result: { questions: e.questions, answers: first.answers } }
+    } finally {
+      await close()
+    }
+  })
+
+  // The status line follows the main conversation's turns; a subagent's or teammate's turn
+  // only counts as an agent running. A pick made while the main turn runs waits for its end.
+  on('turn.start', async ($, e, next) => {
+    try {
+      if (e.agentId !== undefined) {
+        const turn = e.turnId
+        await update($, agents, list => (list.includes(turn) ? list : [...list, turn].slice(-MAX_AGENTS)))
+      } else {
+        isTurnRunning = true
+        const now = await $.clock.now()
+        await update($, since, () => now)
+        await update($, phase, () => 'working')
+        await startTicker($)
+      }
+    } catch (error) {
+      log($, 'status', error)
+    }
+
+    return next(e)
+  })
+
+  // No dialog outlives its turn, so this clears what an interrupted call left behind; a
+  // recorded decision stays and learns the row it was raised in.
+  on('turn.complete', async ($, e, next) => {
+    try {
+      if (e.agentId !== undefined) {
+        const turn = e.turnId
+        await update($, agents, list => list.filter(one => one !== turn))
+      } else {
+        stopTicker()
+        isTurnRunning = false
+        const ended: Phase = e.reason === 'answer' ? 'done' : e.reason
+        await update($, took, () => e.durationMs)
+        await update($, phase, () => ended)
+        const open = await read($, decisions)
+        const anchor = lastRow
+        const isStale = Object.values(open).some(one => one.source === 'ask' || (one.anchor === undefined && anchor !== undefined))
+        if (isStale) {
+          await changeDecisions($, current =>
+            Object.fromEntries(
+              Object.entries(current)
+                .filter(([, one]) => one.source === 'tool')
+                .map(([key, one]) => [key, one.anchor === undefined && anchor !== undefined ? { ...one, anchor } : one]),
+            ),
+          )
+        }
+      }
+    } catch (error) {
+      log($, 'status', error)
+    }
+
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    seats.set(e.surface, e.props.placement)
+    const open = Object.values(await read($, decisions))
+    const chosen = await read($, selected)
+    const writing = await read($, noting)
+    const current = await read($, phase)
+    const ready = await read($, staged)
+    const allTicks = await read($, ticked)
+    const running = (await read($, agents)).length
+    const table = $.ui.resolve(e)
+    const { Box, Button, Text } = table
+    const isTerminal = e.surface === 'terminal'
+    // The mobile app draws no text field yet: there a decision takes no notes.
+    const Input = e.surface !== 'mobile' && 'Input' in table ? table.Input : undefined
+    const status = describeStatus({
+      phase: current,
+      isAsking: open.some(decision => decision.source === 'ask'),
+      open: open.length,
+      agents: running,
+      tookMs: await read($, took),
+    })
+    const statusLine = <Text color={status.color}>{`${status.icon} ${status.label}`}</Text>
+
+    // A minimized pane on the desktop app: what reads at a glance, as clicks may not reach it.
+    if (e.props.placement === 'widget') {
+      return (
+        <Box flexDirection="column">
+          <Text color={open.length > 0 ? DECISION_AMBER : gray(GRAY_QUIET)} bold={open.length > 0}>
+            {`◆ ${plural(open.length, 'open decision')}`}
+          </Text>
+          {open[0] !== undefined && <Text>{open[0].title}</Text>}
+          {open.length > 1 && <Text color={gray(GRAY_DIM)}>{`+ ${open.length - 1} more`}</Text>}
+          {statusLine}
+        </Box>
+      )
+    }
+
+    if (open.length === 0) {
+      return (
+        <Box flexDirection="column">
+          <Text color={gray(GRAY_QUIET)}>No open decisions.</Text>
+          {statusLine}
+        </Box>
+      )
+    }
+
+    const shown = open.some(decision => decision.id === chosen) ? chosen : open[0]?.id
+
+    return (
+      <Box flexDirection="column">
+        <Box gap={1}>
+          <Text backgroundColor={DECISION_AMBER} color="black" bold>
+            {` ◆ ${plural(open.length, 'open decision')} `}
+          </Text>
+          <Button key="hide" dimColor label="Hide" onPress={() => hidePane($)} />
+        </Box>
+        {current === 'working' && open.some(decision => decision.source === 'tool') && (
+          <Text color={DECISION_AMBER}>{'⏳ Claude is working: a pick or note on a recorded decision is sent when the turn ends, and the decision may still change until then.'}</Text>
+        )}
+        {isTerminal && (
+          <Box gap={1}>
+            {open.length > 1 && <Button key="prev" plain hotkey="k" label="↑ previous" onPress={() => moveSelection($, -1)} />}
+            {open.length > 1 && <Button key="next" plain hotkey="j" label="↓ next" onPress={() => moveSelection($, 1)} />}
+            <Text color={gray(GRAY_DIM)}>{`1-9 picks an option of ▶${Input === undefined ? '' : ', n attaches a note a pick takes along'}`}</Text>
+          </Box>
+        )}
+        {open.map(decision => {
+          const isCurrent = decision.id === shown
+          const isAsk = decision.source === 'ask'
+          // A dialog question is answered here only while its call waits for an answer.
+          const canPick = !isAsk || (decision.call !== undefined && asking.has(decision.call))
+          const readyNote = ready[decision.id]
+          const ticks = allTicks[decision.id] ?? []
+          const questionCount = decision.call === undefined ? 0 : (asking.get(decision.call)?.questions.length ?? 0)
+          const best = recommendedIndex(decision)
+          // Hovering the decision lights the transcript row it was raised in, and the title with it.
+          const scope = decision.anchor === undefined ? undefined : hoverScope(decision.anchor)
+
+          return (
+            <Box flexDirection="column" marginTop={1} {...(scope === undefined ? {} : { hover: { scope } })}>
+              <Text
+                color={DECISION_AMBER}
+                bold
+                {...(scope === undefined ? {} : { hover: { scope, color: 'black', backgroundColor: DECISION_AMBER } })}
+              >
+                {isTerminal ? `${isCurrent ? '▶' : ' '} ${decision.title}` : decision.title}
+              </Text>
+              {decision.context !== undefined && <Text color={gray(GRAY_FULL)}>{`   ${decision.context}`}</Text>}
+              {isAsk && canPick && (
+                <Text color={gray(GRAY_DIM)}>
+                  {`   From a dialog: answer here or there, the first answer counts${
+                    questionCount > 1 ? `; all ${questionCount} of its questions from the same place` : ''
+                  }.${decision.multiSelect ? ' Tick options, then ✔ Answer.' : ''}`}
+                </Text>
+              )}
+              {decision.options.map((option, n) => {
+                const isBest = n === best
+                const box = decision.multiSelect ? (ticks.includes(option.label) ? '☑' : '☐') : isBest ? '★' : '○'
+                const mark = <Text color={isBest ? RECOMMEND_GREEN : undefined} bold={isBest}>{`   ${box} `}</Text>
+                const note = option.note ? <Text color={gray(GRAY_FULL)}>{` — ${option.note}`}</Text> : undefined
+                const takesNote = readyNote !== undefined && !decision.multiSelect
+                // The terminal draws a survey-like row; the desktop app its own buttons, the recommended one as primary.
+                const look = isTerminal ? { plain: true as const } : isBest ? { variant: 'primary' as const } : {}
+
+                return canPick ? (
+                  <Box>
+                    {mark}
+                    <Button
+                      key={`pick-${decision.id}-${n}`}
+                      {...look}
+                      {...(isCurrent && n < 9 ? { hotkey: String(n + 1) } : {})}
+                      label={takesNote ? `${option.label} + ✎ note` : option.label}
+                      onPress={() => choose($, decision, option)}
+                    />
+                    {note}
+                  </Box>
+                ) : (
+                  <Box>
+                    {mark}
+                    <Text color={isBest ? RECOMMEND_GREEN : undefined} bold={isBest}>{option.label}</Text>
+                    {note}
+                  </Box>
+                )
+              })}
+              {decision.recommendation !== undefined && (
+                <Text color={RECOMMEND_GREEN}>{`   Recommended: ${decision.recommendation}`}</Text>
+              )}
+              {(decision.notes ?? []).slice(-3).flatMap(noteLines).map(line => (
+                <Text color={USER_GREEN}>{line}</Text>
+              ))}
+              {readyNote !== undefined && writing !== decision.id && (
+                <Box flexDirection="column">
+                  {noteLines(readyNote).map((line, n) => (
+                    <Text color={DECISION_AMBER}>{n === 0 ? line.replace('✎', '✎ ready:') : line}</Text>
+                  ))}
+                  <Text color={gray(GRAY_DIM)}>
+                    {decision.multiSelect
+                      ? '   Not sent yet: ✔ Answer sends the ticked options with it.'
+                      : `   Not sent yet: pick an option to send it along, or ${isAsk ? 'answer with the note alone' : 'send the note alone'}.`}
+                  </Text>
+                </Box>
+              )}
+              {Input !== undefined && writing === decision.id && (
+                <Box flexDirection="column" paddingLeft={3}>
+                  <Input
+                    key="note"
+                    label="✎ "
+                    rows={NOTE_ROWS}
+                    {...(readyNote === undefined ? {} : { value: readyNote })}
+                    placeholder={isAsk ? 'Your own answer, or a note to an option' : 'Note or follow-up question'}
+                    submitLabel="attach"
+                    autoFocus
+                    onSubmit={(value: string) => stage($, decision.id, value)}
+                  />
+                  <Text color={gray(GRAY_DIM)}>Enter attaches the note, nothing is sent yet; empty removes it.</Text>
+                </Box>
+              )}
+              <Box gap={1} paddingLeft={3}>
+                {decision.multiSelect && canPick && (
+                  <Button
+                    key={`answer-${decision.id}`}
+                    {...(isCurrent ? { hotkey: 's' } : {})}
+                    label={`✔ Answer${ticks.length > 0 ? ` (${ticks.length})` : ''}${readyNote === undefined ? '' : ' + ✎ note'}`}
+                    onPress={() => answerTicked($, decision)}
+                  />
+                )}
+                {readyNote !== undefined && canPick && !decision.multiSelect && (
+                  <Button
+                    key={`send-${decision.id}`}
+                    {...(isCurrent ? { hotkey: 's' } : {})}
+                    label={isAsk ? '➤ Answer with the note' : '➤ Send note only'}
+                    onPress={() => sendNote($, decision)}
+                  />
+                )}
+                {readyNote !== undefined && canPick && (
+                  <Button key={`discard-${decision.id}`} label="✕ Remove note" onPress={() => takeStaged($, decision.id)} />
+                )}
+                {Input !== undefined && canPick && (
+                  <Button
+                    key={`note-${decision.id}`}
+                    {...(isCurrent ? { hotkey: 'n' } : {})}
+                    label={readyNote !== undefined ? '✎ Edit note' : isAsk ? '✎ Own answer / note' : '✎ Note'}
+                    onPress={() => startNote($, decision.id)}
+                  />
+                )}
+                {decision.anchor !== undefined && (
+                  <Button key={`show-${decision.id}`} label="↗ Show" onPress={() => scrollTo($, decision.anchor ?? '', 'center')} />
+                )}
+                {decision.source === 'tool' && (
+                  <Button
+                    key={`dismiss-${decision.id}`}
+                    label="✕ Dismiss"
+                    onPress={() => changeDecisions($, removeDecisions([decision.id]))}
+                  />
+                )}
+              </Box>
+            </Box>
+          )
+        })}
+      </Box>
+    )
+  })
+
+  // The band: what the session is doing, the open decisions (a press shows the pane), and
+  // the tool-output toggle. Only the running main turn reads the clock, once a second.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+
+    const open = Object.values(await read($, decisions))
+    const count = open.length
+    const current = await read($, phase)
+    const isShown = await read($, showOutput)
+    const flashing = await read($, pulse)
+    const running = (await read($, agents)).length
+    const elapsed = current === 'working' ? Math.max(0, (await read($, tick)) - (await read($, since))) : undefined
+    const status = describeStatus({
+      phase: current,
+      isAsking: open.some(decision => decision.source === 'ask'),
+      open: count,
+      agents: running,
+      tookMs: await read($, took),
+      ...(elapsed === undefined ? {} : { elapsedMs: elapsed }),
+    })
+    const { Box, Button, Text } = $.ui.resolve(e)
+
+    const badge = count > 0 ? mix(BADGE_SETTLED, BADGE_FLASH, flashing) : gray(GRAY_QUIET)
+    const label = `◆ ${plural(count, 'open decision')}`
+
+    return (
+      <Box gap={1}>
+        <Text color={status.color} bold>
+          {`${status.icon} ${status.label}`}
+        </Text>
+        <Button key="decisions" hotkey="d" label={label} onPress={() => showPane($, e.surface)}>
+          <Text color={badge} bold={count > 0}>
+            {label}
+          </Text>
+        </Button>
+        <Button
+          key="toggle-output"
+          hotkey="t"
+          label={isShown ? 'Tool output: shown' : 'Tool output: hidden'}
+          onPress={() => toggleOutput($)}
+        />
+      </Box>
+    )
+  })
+}
