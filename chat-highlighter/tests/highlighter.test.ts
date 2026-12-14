@@ -448,6 +448,48 @@ describe('recorded decisions', () => {
     expect(await pane.find({ type: 'Text', text: 'X?' })).toBeDefined()
   })
 
+  test('a decision closed in another session (a fork, its parent) closes here too, and one closed here tells the others', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    // The store the sessions share, and the decisions as the plugin last wrote them.
+    const store = new Map<string, unknown>()
+    on('store.get', (_$, e) => ({ value: store.get(e.key) }))
+    on('store.set', (_$, e) => {
+      store.set(e.key, e.value)
+      return { value: undefined }
+    })
+    on('store.delete', (_$, e) => {
+      store.delete(e.key)
+      return { value: undefined }
+    })
+    on('store.keys', () => ({ value: [...store.keys()] }))
+    // The sync runs on the session's clock: start the session on the mocked one.
+    on('session.start', (_$, e) => ({ cwd: e.cwd }))
+    on('ui.log', () => ({ value: undefined }))
+    let held: Record<string, { key?: string }> = {}
+    on('state.set', (_$, e, next) => {
+      if (e.plugin === PLUGIN && e.key === 'decisions') held = e.value as typeof held
+      return next(e)
+    })
+    await $.session.start({ cwd: '.', surface: 'desktop', isInteractive: true } as never)
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }, { id: 'y', title: 'Y?', context: 'Why it matters.' }] })
+    await clock.settle()
+    const keyX = held.x?.key ?? ''
+    const keyY = held.y?.key ?? ''
+    expect(keyX).not.toBe('')
+    expect(keyX).not.toBe(keyY)
+
+    // Another session closes x: this one drops it at its next look.
+    store.set(`closed:${keyX}`, 1)
+    await clock.advance(6000)
+    expect(await $.tool.call({ tool: TOOL, action: 'close', ids: [] })).toMatchObject({ result: 'Open decisions:\n- y: Y?' })
+
+    // Closing y here leaves its record for the others.
+    await $.tool.call({ tool: TOOL, action: 'close', ids: ['y'] })
+    await clock.settle()
+    expect(store.has(`closed:${keyY}`)).toBe(true)
+  })
+
   test('a decision without a context is refused, and nothing of the call is recorded', async ($, on) => {
     const clock = mock.clock(on)
     panes(on)

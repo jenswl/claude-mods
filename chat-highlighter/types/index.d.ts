@@ -19,6 +19,8 @@ export type Decision = {
   anchor?: string
   /** The person's notes on it, oldest first, as sent back into the session. */
   notes?: string[]
+  /** A recorded decision's token, shared with its copies in forked sessions: closed in one, it closes in all. */
+  key?: string
 }
 
 /** Open decisions by id, in the order they were opened. */

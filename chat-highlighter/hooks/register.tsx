@@ -25,6 +25,9 @@ const FLASH_MS = 700
 const TICK_MS = 1000
 const MAX_NOTES = 5
 const MAX_AGENTS = 50
+const SYNC_MS = 5000
+const CLOSED_PREFIX = 'closed:'
+const CLOSED_KEEP_MS = 30 * 24 * 60 * 60 * 1000
 const NOTE_PREFIX = 'Re decision'
 const CHOICE_PREFIX = 'Decided'
 
@@ -310,9 +313,11 @@ const hidePane = async ($: EngineInterface) => {
   }
 }
 
+// Open decisions stay with the conversation (`lasts`): a resume brings them back, and a fork
+// starts with its parent's, so the person may decide in either. Every write of them keeps it.
 const changeDecisions = async ($: EngineInterface, change: (open: OpenDecisions) => OpenDecisions) => {
   const was = await read($, decisions)
-  await update($, decisions, change)
+  await update($, decisions, change, { lasts: 'transcript' })
   const now = await read($, decisions)
   const before = Object.keys(was).length
   const isAdded = Object.keys(now).some(id => !(id in was))
@@ -322,6 +327,44 @@ const changeDecisions = async ($: EngineInterface, change: (open: OpenDecisions)
 
 const removeDecisions = (ids: readonly string[]) => (open: OpenDecisions) =>
   Object.fromEntries(Object.entries(open).filter(([id]) => !ids.includes(id)))
+
+// A decision's copies in other sessions (a fork, its parent) learn of its end through the
+// plugin's store, which sessions share: one record per closed decision, by its token.
+const newKey = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+
+const markClosed = async ($: EngineInterface, closed: readonly Decision[]) => {
+  try {
+    const at = await $.clock.now()
+    for (const decision of closed) {
+      if (decision.key !== undefined) await $.store.set(`${CLOSED_PREFIX}${decision.key}`, at)
+    }
+  } catch (error) {
+    log($, 'decision sync', error)
+  }
+}
+
+const syncClosed = async ($: EngineInterface) => {
+  const keyed = Object.values(await read($, decisions)).filter(one => one.source === 'tool' && one.key !== undefined)
+  const ended: string[] = []
+  for (const decision of keyed) {
+    if ((await $.store.get(`${CLOSED_PREFIX}${decision.key}`)) !== undefined) ended.push(decision.id)
+  }
+  if (ended.length > 0) await changeDecisions($, removeDecisions(ended))
+}
+
+const pruneClosed = async ($: EngineInterface) => {
+  const now = await $.clock.now()
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith(CLOSED_PREFIX)) continue
+    const at = await $.store.get(key)
+    if (typeof at !== 'number' || now - at > CLOSED_KEEP_MS) await $.store.delete(key)
+  }
+}
+
+const dismiss = async ($: EngineInterface, decision: Decision) => {
+  await changeDecisions($, removeDecisions([decision.id]))
+  await markClosed($, [decision])
+}
 
 // j/k move the selection through the open decisions, wrapping at either end.
 const moveSelection = async ($: EngineInterface, by: 1 | -1) => {
@@ -431,7 +474,7 @@ const choose = async ($: EngineInterface, decision: Decision, option: DecisionOp
     $,
     `${CHOICE_PREFIX} "${decision.title}" (${decision.id}): ${label}${note === '' ? '' : `\nNote: ${note}`}`,
     `The user picked "${label}"${note === '' ? '' : ' with a note'} for "${decision.title}" in the Open decisions pane`,
-    async () => undefined,
+    () => markClosed($, [decision]),
     restore,
   )
   const what = note === '' ? label : `${label} + note`
@@ -465,11 +508,16 @@ const sendNote = async ($: EngineInterface, decision: Decision) => {
   if (note === '') return
   // The note joins the decision's sent notes once it went in; refused, it is ready again.
   const keep = () =>
-    update($, decisions, open => {
-      const current = open[decision.id]
-      if (current === undefined) return open
-      return { ...open, [decision.id]: { ...current, notes: [...(current.notes ?? []), note].slice(-MAX_NOTES) } }
-    })
+    update(
+      $,
+      decisions,
+      open => {
+        const current = open[decision.id]
+        if (current === undefined) return open
+        return { ...open, [decision.id]: { ...current, notes: [...(current.notes ?? []), note].slice(-MAX_NOTES) } }
+      },
+      { lasts: 'transcript' },
+    )
   const restore = () => update($, staged, current => (decision.id in current ? current : { ...current, [decision.id]: note }))
   send(
     $,
@@ -531,6 +579,8 @@ let isTurnRunning = false
 // leaves a timer behind.
 let ticker: { cancel: () => void } | undefined
 let generation = 0
+// Looks every few seconds whether another session closed one of the open decisions.
+let syncer: { cancel: () => void } | undefined
 
 const stopTicker = () => {
   generation += 1
@@ -627,6 +677,14 @@ export const register: Register = on => {
     } catch (error) {
       log($, 'status clock', error)
     }
+    try {
+      syncer?.cancel()
+      syncer = $.clock.every(SYNC_MS, () => syncClosed($).catch(error => log($, 'decision sync', error)))
+      await pruneClosed($)
+      await syncClosed($)
+    } catch (error) {
+      log($, 'decision sync', error)
+    }
 
     return next(e)
   })
@@ -683,6 +741,7 @@ export const register: Register = on => {
           const before = open[decision.id]
           nextOpen[decision.id] = {
             ...decision,
+            key: before?.key ?? newKey(),
             ...(before?.anchor === undefined ? {} : { anchor: before.anchor }),
             ...(before?.notes === undefined ? {} : { notes: before.notes }),
           }
@@ -691,7 +750,9 @@ export const register: Register = on => {
       })
     } else if (input.action === 'close') {
       const ids = (Array.isArray(input.ids) ? input.ids : []).filter((id): id is string => typeof id === 'string')
+      const closing = Object.values(await read($, decisions)).filter(one => ids.includes(one.id))
       await changeDecisions($, removeDecisions(ids))
+      await markClosed($, closing)
     } else {
       return { deny: 'action must be "open" or "close".' }
     }
@@ -1192,7 +1253,7 @@ export const register: Register = on => {
                   <Button
                     key={`dismiss-${decision.id}`}
                     label="✕ Dismiss"
-                    onPress={() => changeDecisions($, removeDecisions([decision.id]))}
+                    onPress={() => dismiss($, decision)}
                   />
                 )}
               </Box>

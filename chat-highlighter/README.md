@@ -12,6 +12,7 @@ Decisions in the pane:
 
 - Claude must give each recorded decision a **context** (what it is about, what depends on it) and a title that reads without the chat; a call without a context is refused.
 - The reply a decision was raised in gets a quiet frame (`◆ open decision`). Hovering the decision in the pane lights that frame and the decision's title, and hovering the frame lights the decision. **↗ Show** scrolls to the reply when it is off screen.
+- Open decisions stay with the conversation: a resume brings them back, and a forked session starts with its parent's. Decided, closed or dismissed in one session, a decision leaves the others within a few seconds (through the plugin's store, which sessions share). A session started fresh, without the parent's conversation, has no copy to close.
 
 Not shown: a permission prompt that waits for you still reads as `working` (the engine gives mods no reliable signal for it on Claude Desktop).
 
