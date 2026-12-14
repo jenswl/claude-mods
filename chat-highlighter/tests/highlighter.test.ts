@@ -554,7 +554,7 @@ describe('recommendation', () => {
 })
 
 describe('status', () => {
-  const base = { phase: 'ready' as const, isAsking: false, open: 0, agents: 0, tookMs: 0 }
+  const base = { phase: 'ready' as const, isAsking: false, open: 0, agents: 0, shells: 0, tookMs: 0 }
 
   test('says what the session is doing, a waiting question first', () => {
     expect(describeStatus(base).label).toBe('ready')
@@ -565,6 +565,8 @@ describe('status', () => {
     expect(describeStatus({ ...base, phase: 'done', tookMs: 130_000 }).label).toBe('done in 2:10')
     expect(describeStatus({ ...base, phase: 'done', agents: 2 }).label).toBe('2 agents running')
     expect(describeStatus({ ...base, phase: 'working', agents: 1 }).label).toBe('working · 1 agent running')
+    expect(describeStatus({ ...base, phase: 'done', shells: 2 }).label).toBe('2 background commands running')
+    expect(describeStatus({ ...base, phase: 'working', agents: 1, shells: 1 }).label).toBe('working · 1 agent, 1 background command running')
     expect(describeStatus({ ...base, phase: 'aborted' }).label).toBe('interrupted')
     expect(describeStatus({ ...base, phase: 'error' }).label).toBe('stopped by an error')
     expect(describeStatus({ ...base, phase: 'refusal' }).label).toBe('refused')
@@ -599,6 +601,26 @@ describe('status', () => {
     await $.tool.call({ tool: TOOL, action: 'close', ids: ['x'] })
     await clock.settle()
     expect(await band.find({ type: 'Text', text: '■ interrupted' })).toBeDefined()
+  })
+
+  test('a shell command in the background counts as running until TaskStop ends it', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    on('tool.call', { tool: 'Bash' }, () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bg-7' } }) as never)
+    on('tool.call', { tool: 'TaskStop' }, () => ({ result: { message: 'stopped', task_id: 'bg-7', task_type: 'local_bash' } }) as never)
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: BAND })
+
+    await $.turn.start({ turnId: 't1', text: 'go' } as never)
+    await $.tool.call({ tool: 'Bash', tool_use_id: 'call-7', command: 'sleep 100', run_in_background: true } as never)
+    await $.turn.complete({ turnId: 't1', reason: 'answer', durationMs: 25_000, answer: '', isAborted: false } as never)
+    await clock.settle()
+    expect(await band.find({ type: 'Text', text: '● 1 background command running' })).toBeDefined()
+
+    await $.tool.call({ tool: 'TaskStop', task_id: 'bg-7' } as never)
+    await clock.settle()
+    expect(await band.find({ type: 'Text', text: '✓ done in 0:25' })).toBeDefined()
   })
 
   test('an open dialog shows as a question waiting for the person', async ($, on) => {

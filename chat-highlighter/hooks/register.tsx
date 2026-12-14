@@ -47,6 +47,7 @@ const since = atom({ plugin: 'chat-highlighter', key: 'since' } as const, 0)
 const tick = atom({ plugin: 'chat-highlighter', key: 'tick' } as const, 0)
 const took = atom({ plugin: 'chat-highlighter', key: 'took' } as const, 0)
 const agents = atom({ plugin: 'chat-highlighter', key: 'agents' } as const, [])
+const shells = atom({ plugin: 'chat-highlighter', key: 'shells' } as const, [])
 
 const NOTE_ROWS = 3
 
@@ -154,6 +155,8 @@ export type StatusInput = {
   open: number
   /** Subagent or teammate turns running. */
   agents: number
+  /** Shell commands of the main conversation running in the background. */
+  shells: number
   /** How long the running main turn has taken so far; undefined: do not show a time. */
   elapsedMs?: number
   /** How long the last main turn took; 0: unknown. */
@@ -165,7 +168,12 @@ export type Status = { icon: string; label: string; color: string }
 // What the session is doing, as one short line: a waiting dialog first (the turn is
 // blocked on the person), then a running turn, then what the person owes after one.
 export const describeStatus = (s: StatusInput): Status => {
-  const others = s.agents > 0 ? ` · ${plural(s.agents, 'agent')} running` : ''
+  const parts = [
+    ...(s.agents > 0 ? [plural(s.agents, 'agent')] : []),
+    ...(s.shells > 0 ? [plural(s.shells, 'background command')] : []),
+  ]
+  const running = parts.length > 0 ? `${parts.join(', ')} running` : ''
+  const others = running === '' ? '' : ` · ${running}`
   if (s.isAsking) return { icon: '?', label: `waiting for you: question${others}`, color: ASK_YELLOW }
   if (s.phase === 'working') {
     const spin = s.elapsedMs === undefined ? '●' : (SPIN[Math.floor(s.elapsedMs / TICK_MS) % SPIN.length] ?? '●')
@@ -173,7 +181,7 @@ export const describeStatus = (s: StatusInput): Status => {
     return { icon: spin, label: `working${time}${others}`, color: WORK_BLUE }
   }
   if (s.open > 0) return { icon: '●', label: `waiting for you${others}`, color: DECISION_AMBER }
-  if (s.agents > 0) return { icon: '●', label: `${plural(s.agents, 'agent')} running`, color: WORK_BLUE }
+  if (running !== '') return { icon: '●', label: running, color: WORK_BLUE }
   switch (s.phase) {
     case 'done':
       return { icon: '✓', label: s.tookMs > 0 ? `done in ${clockText(s.tookMs)}` : 'done', color: RECOMMEND_GREEN }
@@ -543,6 +551,21 @@ const startTicker = async ($: EngineInterface) => {
   })
 }
 
+const trackBackground = async ($: EngineInterface, call: { tool_use_id?: string; agentId?: string }, res: unknown) => {
+  try {
+    const out = (res as { result?: unknown }).result as
+      | { backgroundTaskId?: unknown; backgroundEndsWithFinalResponse?: unknown }
+      | undefined
+    const id = out?.backgroundTaskId
+    // A subagent's command reports to the subagent, and one that ends with its caller's answer sends no notification.
+    if (typeof id !== 'string' || id === '' || call.agentId !== undefined || out?.backgroundEndsWithFinalResponse === true) return
+    const started = { id, call: call.tool_use_id ?? '' }
+    await update($, shells, list => (list.some(one => one.id === id) ? list : [...list, started].slice(-MAX_AGENTS)))
+  } catch (error) {
+    log($, 'background commands', error)
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     try {
@@ -875,6 +898,53 @@ export const register: Register = on => {
     }
   })
 
+  // A shell command of the main conversation that went on in the background (asked for, Ctrl+B,
+  // or past its timeout) counts as running until its notification comes back or TaskStop ends it.
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const res = await next(e)
+    await trackBackground($, e, res)
+
+    return res
+  })
+
+  on('tool.call', { tool: 'PowerShell' }, async ($, e, next) => {
+    const res = await next(e)
+    await trackBackground($, e, res)
+
+    return res
+  })
+
+  on('tool.call', { tool: 'TaskStop' }, async ($, e, next) => {
+    const res = await next(e)
+    try {
+      const input = e as { task_id?: unknown; shell_id?: unknown }
+      const id = input.task_id ?? input.shell_id
+      if (typeof id === 'string' && res.deny === undefined) await update($, shells, list => list.filter(one => one.id !== id))
+    } catch (error) {
+      log($, 'background commands', error)
+    }
+
+    return res
+  })
+
+  // A background task's notification names its task: the command it reports on has ended.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind === 'task-notification') {
+      try {
+        const ended = new Set(
+          (await read($, shells))
+            .filter(one => e.text.includes(one.id) || (one.call !== '' && e.text.includes(one.call)))
+            .map(one => one.id),
+        )
+        if (ended.size > 0) await update($, shells, list => list.filter(one => !ended.has(one.id)))
+      } catch (error) {
+        log($, 'background commands', error)
+      }
+    }
+
+    return next(e)
+  })
+
   // The status line follows the main conversation's turns; a subagent's or teammate's turn
   // only counts as an agent running. A pick made while the main turn runs waits for its end.
   on('turn.start', async ($, e, next) => {
@@ -948,6 +1018,7 @@ export const register: Register = on => {
       isAsking: open.some(decision => decision.source === 'ask'),
       open: open.length,
       agents: running,
+      shells: (await read($, shells)).length,
       tookMs: await read($, took),
     })
     const statusLine = <Text color={status.color}>{`${status.icon} ${status.label}`}</Text>
@@ -1149,6 +1220,7 @@ export const register: Register = on => {
       isAsking: open.some(decision => decision.source === 'ask'),
       open: count,
       agents: running,
+      shells: (await read($, shells)).length,
       tookMs: await read($, took),
       ...(elapsed === undefined ? {} : { elapsedMs: elapsed }),
     })

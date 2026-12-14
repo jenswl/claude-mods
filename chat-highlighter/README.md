@@ -4,7 +4,7 @@ A Claude Code mod: colors your messages green and question dialogs light yellow,
 
 The band above the prompt shows:
 
-- **Status**: `○ ready`, `◐ working 1:23` (clock ticks while Claude works), `? waiting for you: question` (a dialog is open), `● waiting for you` (open decisions after the turn), `✓ done in 2:10`, `■ interrupted`, `✕ stopped by an error`, `✕ refused`, plus `· N agents running` for subagents.
+- **Status**: `○ ready`, `◐ working 1:23` (clock ticks while Claude works), `? waiting for you: question` (a dialog is open), `● waiting for you` (open decisions after the turn), `✓ done in 2:10`, `■ interrupted`, `✕ stopped by an error`, `✕ refused`, plus `· N agents, N background commands running` for subagents and shell commands that run on in the background (until their completion notice or TaskStop).
 - **`◆ N open decisions`**: click (or `d` while the band is focused) to show the decisions pane, also when Claude Desktop kept it undrawn or minimized it to a widget. Hide it with its **Hide** button; a new decision shows it again.
 - **Tool output** toggle (`t`).
 

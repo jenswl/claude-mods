@@ -1,5 +1,8 @@
 export type DecisionOption = { label: string; note?: string }
 
+/** A shell command of the main conversation running in the background: its task id and the call that started it. */
+export type BackgroundShell = { id: string; call: string }
+
 /** One decision left to the person: recorded by the model's tool call, or an open AskUserQuestion. */
 export type Decision = {
   id: string
@@ -54,6 +57,8 @@ declare module 'claude-code' {
       took: number
       /** The turn ids of the subagent and teammate turns running now. */
       agents: string[]
+      /** The main conversation's shell commands running in the background, until their notification or TaskStop. */
+      shells: BackgroundShell[]
     }
   }
 }
