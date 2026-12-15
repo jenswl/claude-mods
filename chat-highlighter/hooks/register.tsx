@@ -380,6 +380,38 @@ const moveSelection = async ($: EngineInterface, by: 1 | -1) => {
 // wait would run the press past its budget and swallow the toast saying what was sent.
 // `onSent` runs once the prompt went in, `onDropped` when it was refused, so a pick or note
 // that never reached the session is not lost.
+// Claude Desktop marks a session "waiting" (needs input) when an answer ends with a question,
+// and lifts it only for a prompt typed in its own box: a pick or note sent from the pane leaves
+// the old question standing. When the turn a pane prompt started ends without a new question,
+// the mod acknowledges the mark itself, as the row menu's "Mark as completed" does. Elsewhere
+// the app's tool is missing and the call simply fails.
+const MAX_SENT = 20
+const CLEAR_TRIES = 3
+const CLEAR_WAIT_MS = 1500
+const sentPrompts = new Set<string>()
+let isPaneTurn = false
+let mainTurns = 0
+
+const endsWithQuestion = (answer: string) => {
+  const last = answer.trim().split('\n').filter(line => line.trim() !== '').at(-1) ?? ''
+  return /\?[\s*_`)"'»“”]*$/.test(last)
+}
+
+const clearWaiting = async ($: EngineInterface) => {
+  const turn = mainTurns
+  for (let n = 0; n < CLEAR_TRIES; n += 1) {
+    // The app counts the session as working for a moment after the turn's end, and refuses then.
+    await $.clock.sleep(CLEAR_WAIT_MS)
+    if (mainTurns !== turn || isTurnRunning) return
+    try {
+      const res = await $.mcp.call('ccd_sidebar', 'mark_completed', { session_id: 'self' })
+      if (!res.isError) return
+    } catch {
+      return
+    }
+  }
+}
+
 // `consent` names the person's press the prompt answers: without it the turn counts as the
 // plugin's, not theirs, and the app refuses what needs the person's own turn (a new session).
 const send = (
@@ -392,6 +424,11 @@ const send = (
   const dropped = (why: string) => {
     toast($, `Not sent: ${why}`)
     onDropped().catch(error => log($, 'restore after a dropped prompt', error))
+  }
+  sentPrompts.add(text)
+  for (const old of sentPrompts) {
+    if (sentPrompts.size <= MAX_SENT) break
+    sentPrompts.delete(old)
   }
   $.prompt.submit({ text, asUser: true, consent }).then(
     sent => {
@@ -1015,6 +1052,8 @@ export const register: Register = on => {
         await update($, agents, list => (list.includes(turn) ? list : [...list, turn].slice(-MAX_AGENTS)))
       } else {
         isTurnRunning = true
+        mainTurns += 1
+        isPaneTurn = sentPrompts.delete(e.text)
         const now = await $.clock.now()
         await update($, since, () => now)
         await update($, phase, () => 'working')
@@ -1037,6 +1076,8 @@ export const register: Register = on => {
       } else {
         stopTicker()
         isTurnRunning = false
+        if (isPaneTurn && e.reason === 'answer' && !endsWithQuestion(e.answer)) void clearWaiting($)
+        isPaneTurn = false
         const ended: Phase = e.reason === 'answer' ? 'done' : e.reason
         await update($, took, () => e.durationMs)
         await update($, phase, () => ended)

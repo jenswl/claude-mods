@@ -777,6 +777,45 @@ describe('notes on decisions', () => {
     expect(shown.has('decisions')).toBe(false)
   })
 
+  test('the turn a pick started lifts the desktop\'s waiting mark when it ends without a new question', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    on('prompt.submit', (_$, e) => ({ text: e.text }))
+    on('ui.toast', () => ({ value: undefined }))
+    on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    const marks: string[] = []
+    on('mcp.call', (_$, e) => {
+      marks.push(`${e.server}/${e.tool}/${String(e.args.session_id)}`)
+      return { value: { content: [], isError: false } }
+    })
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: twoDecisions })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'Pane', requestId: 'decisions', props: PANE })
+
+    // The pick's turn ends with a statement: the mark is lifted once the app sees the session idle.
+    await pane.press({ key: 'pick-y-0' })
+    await clock.settle()
+    await $.turn.start({ turnId: 't1', text: 'Decided "Y?" (y): b' } as never)
+    await $.turn.complete({ turnId: 't1', reason: 'answer', durationMs: 1, answer: 'Done.\n\nNothing left.', isAborted: false } as never)
+    await clock.advance(2000)
+    expect(marks).toEqual(['ccd_sidebar/mark_completed/self'])
+
+    // It ends with a new question: the waiting mark stays.
+    await pane.press({ key: 'pick-x-0' })
+    await clock.settle()
+    await $.turn.start({ turnId: 't2', text: 'Decided "X?" (x): a' } as never)
+    await $.turn.complete({ turnId: 't2', reason: 'answer', durationMs: 1, answer: 'Done.\n\nShall I push?', isAborted: false } as never)
+    await clock.advance(5000)
+    expect(marks).toHaveLength(1)
+
+    // A typed prompt's turn is the app's own to settle.
+    await $.turn.start({ turnId: 't3', text: 'typed' } as never)
+    await $.turn.complete({ turnId: 't3', reason: 'answer', durationMs: 1, answer: 'Done.', isAborted: false } as never)
+    await clock.advance(5000)
+    expect(marks).toHaveLength(1)
+  })
+
   test('a pick takes the attached note along, and a note keeps its lines', async ($, on) => {
     const clock = mock.clock(on)
     panes(on)
