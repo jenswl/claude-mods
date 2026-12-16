@@ -431,6 +431,29 @@ describe('recorded decisions', () => {
     expect(shown.has('decisions')).toBe(true)
   })
 
+  test('after a reload forgot where the pane sits, the badge reopens it instead of leaving it as it was', async ($, on) => {
+    const clock = mock.clock(on)
+    const calls: string[] = []
+    const shown = panes(on, calls)
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(shown.has('decisions')).toBe(true)
+
+    // No Pane render since the module loaded: its seat is unknown.
+    calls.length = 0
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', props: BAND })
+    await band.press({ key: 'decisions' })
+    await clock.settle()
+    expect(calls).toEqual(['close decisions', 'open decisions'])
+
+    // Drawn docked: the badge only opens it again.
+    await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'Pane', requestId: 'decisions', props: PANE })
+    calls.length = 0
+    await band.press({ key: 'decisions' })
+    await clock.settle()
+    expect(calls).toEqual(['open decisions'])
+  })
+
   test('the desktop app draws options as its own buttons, the recommended one as primary, without terminal hints', async ($, on) => {
     const clock = mock.clock(on)
     panes(on)

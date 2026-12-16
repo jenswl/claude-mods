@@ -292,11 +292,16 @@ const syncPane = async ($: EngineInterface, before: number, isAdded: boolean) =>
 
 // The person asked for the pane (the band's badge): an open from their press is placed at
 // any width, so this opens it again even when it is open already, to place an undrawn one.
-// A pane the desktop app minimized to a widget is closed first so it comes back full.
+// An open pane is closed first unless this surface is known to show it docked: one the desktop
+// app minimized to a widget, a tab behind another, or one whose seat a reload forgot (the seats
+// start empty) would otherwise stay as it is, and the press would seem to do nothing.
 const showPane = async ($: EngineInterface, surface: string) => {
   await update($, panelWanted, () => true)
   try {
-    if (seats.get(surface) === 'widget' && (await isPaneOpen($))) await $.ui.close({ id: PANE })
+    const pane = (await $.ui.panes()).find(one => one.id === PANE)
+    const seat = seats.get(surface)
+    const isSeen = pane?.isShown === true && pane.isPlaced && seat !== undefined && seat !== 'widget'
+    if (pane !== undefined && !isSeen) await $.ui.close({ id: PANE })
     const opened = await $.ui.open({ id: PANE, title: PANE_TITLE })
     if (!opened.isPlaced) toast($, `The decisions pane is not shown: ${opened.reason}`)
   } catch (error) {
