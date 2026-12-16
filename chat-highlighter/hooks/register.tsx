@@ -382,15 +382,30 @@ const moveSelection = async ($: EngineInterface, by: 1 | -1) => {
 // that never reached the session is not lost.
 // Claude Desktop marks a session "waiting" (needs input) when an answer ends with a question,
 // and lifts it only for a prompt typed in its own box: a pick or note sent from the pane leaves
-// the old question standing. When the turn a pane prompt started ends without a new question,
-// the mod acknowledges the mark itself, as the row menu's "Mark as completed" does. Elsewhere
-// the app's tool is missing and the call simply fails.
+// the old question standing. So the mod acknowledges the mark itself, as the row menu's "Mark
+// as completed" does: at the press, while the session is still idle (the app refuses it while
+// a turn runs), and again when the turn the pane prompt started ends without a new question.
+// Elsewhere the app's tool is missing and the call simply fails.
 const MAX_SENT = 20
 const CLEAR_TRIES = 3
 const CLEAR_WAIT_MS = 1500
+const CLEAR_NOW_MS = 800
 const sentPrompts = new Set<string>()
 let isPaneTurn = false
 let mainTurns = 0
+let isMarkFailureLogged = false
+
+const markCompleted = async ($: EngineInterface) => {
+  try {
+    const res = await $.mcp.call('ccd_sidebar', 'mark_completed', { session_id: 'self' })
+    if (!res.isError) return true
+    if (!isMarkFailureLogged) log($, 'mark as completed', res.content.map(c => ('text' in c ? c.text : '')).join(' '))
+  } catch (error) {
+    if (!isMarkFailureLogged) log($, 'mark as completed', error)
+  }
+  isMarkFailureLogged = true
+  return false
+}
 
 const endsWithQuestion = (answer: string) => {
   const last = answer.trim().split('\n').filter(line => line.trim() !== '').at(-1) ?? ''
@@ -403,12 +418,7 @@ const clearWaiting = async ($: EngineInterface) => {
     // The app counts the session as working for a moment after the turn's end, and refuses then.
     await $.clock.sleep(CLEAR_WAIT_MS)
     if (mainTurns !== turn || isTurnRunning) return
-    try {
-      const res = await $.mcp.call('ccd_sidebar', 'mark_completed', { session_id: 'self' })
-      if (!res.isError) return
-    } catch {
-      return
-    }
+    if (await markCompleted($)) return
   }
 }
 
@@ -430,7 +440,9 @@ const send = (
     if (sentPrompts.size <= MAX_SENT) break
     sentPrompts.delete(old)
   }
-  $.prompt.submit({ text, asUser: true, consent }).then(
+  // The press comes while the session waits: lift the mark first, then send; never held long.
+  const cleared = isTurnRunning ? Promise.resolve() : Promise.race([markCompleted($), $.clock.sleep(CLEAR_NOW_MS)])
+  cleared.then(() => $.prompt.submit({ text, asUser: true, consent })).then(
     sent => {
       if (sent.drop !== undefined) return dropped(sent.drop)
       onSent().catch(error => log($, 'after a sent prompt', error))
