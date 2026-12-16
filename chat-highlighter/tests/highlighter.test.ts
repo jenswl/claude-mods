@@ -559,6 +559,43 @@ describe('recorded decisions', () => {
     await clock.settle()
     expect(await row.drawn()).toMatchObject({ type: 'engine' })
   })
+
+  test('after a compaction took its row, "Show" says so, and raising the decision again anchors it anew', async ($, on) => {
+    const clock = mock.clock(on)
+    panes(on)
+    engineDraws(on)
+    on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    on('session.compact', () => ({ messages: [{ role: 'user', text: 'Summary.', toolUses: [] }] as never }))
+    on('ui.scroll', () => ({ deny: 'no such row' }))
+    const toasts: string[] = []
+    on('ui.toast', (_$, e) => {
+      toasts.push(String(e.text))
+      return { value: undefined }
+    })
+    const reply = { plugin: PLUGIN, surface: 'desktop' as const, component: 'AssistantMessage' as const, requestId: 'row-1' }
+
+    await $.turn.start({ turnId: 't1', text: 'go' } as never)
+    await $.ui.mount({ ...reply, props: { text: 'Which one?', isFirstOfReply: true } })
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.' }] })
+    await $.turn.complete({ turnId: 't1', reason: 'answer', durationMs: 1, answer: '', isAborted: false } as never)
+    await clock.settle()
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'Summary.', toolUses: [] }] } as never)
+    await clock.settle()
+
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'Pane', requestId: 'decisions', props: PANE })
+    await pane.press({ key: 'show-x' })
+    await clock.settle()
+    expect(toasts.at(-1)).toBe('The message this decision came from is no longer in the chat: a compaction removed it.')
+    expect(await pane.find({ key: 'show-x' })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: 'message no longer in the chat' })).toBeDefined()
+
+    // Raised again: the old row is let go, so it takes the next row it is drawn in.
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X now?', context: 'Why it matters.' }] })
+    await clock.settle()
+    expect(await pane.find({ type: 'Text', text: 'message no longer in the chat' })).toBeUndefined()
+    expect(await pane.find({ key: 'show-x' })).toBeUndefined()
+  })
 })
 
 describe('robustness', () => {

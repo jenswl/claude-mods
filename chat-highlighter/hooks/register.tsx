@@ -253,16 +253,28 @@ const log = ($: EngineInterface, what: string, error: unknown) => {
   }
 }
 
-const scrollTo = async ($: EngineInterface, id: string, block: 'start' | 'center' | 'end') => {
+// "Show" brings the decision's row into view. A row a compaction took from the chat cannot be
+// shown: the toast says why, and the card then says so in place of the button. Only a move that
+// lost to another one is no sign of a missing row.
+const showRow = async ($: EngineInterface, decision: Decision) => {
+  let deny: string | undefined
   try {
-    const res = await $.ui.scroll({ to: { requestId: id }, block })
-    if (res.deny === undefined) return true
-    toast($, `Cannot scroll: ${res.deny}`)
+    deny = (await $.ui.scroll({ to: { requestId: decision.anchor ?? '' }, block: 'center' })).deny
   } catch (error) {
-    toast($, `Cannot scroll: ${errorText(error)}`)
+    deny = errorText(error)
   }
-
-  return false
+  if (deny === undefined) return
+  if (/moved meanwhile/.test(deny)) return toast($, `Cannot scroll: ${deny}`)
+  toast(
+    $,
+    decision.isCompacted === true
+      ? 'The message this decision came from is no longer in the chat: a compaction removed it.'
+      : `The message this decision came from cannot be shown: ${deny}`,
+  )
+  await changeDecisions($, open => {
+    const one = open[decision.id]
+    return one === undefined ? open : { ...open, [decision.id]: { ...one, isAnchorGone: true } }
+  })
 }
 
 // One hover group per transcript row: the pane's decisions and the row they were raised in light together.
@@ -796,7 +808,8 @@ export const register: Register = on => {
           nextOpen[decision.id] = {
             ...decision,
             key: before?.key ?? newKey(),
-            ...(before?.anchor === undefined ? {} : { anchor: before.anchor }),
+            // Raised again after a compaction, it takes the row it is raised in now.
+            ...(before?.anchor === undefined || before.isCompacted === true ? {} : { anchor: before.anchor }),
             ...(before?.notes === undefined ? {} : { notes: before.notes }),
           }
         }
@@ -1062,6 +1075,24 @@ export const register: Register = on => {
 
   // The status line follows the main conversation's turns; a subagent's or teammate's turn
   // only counts as an agent running. A pick made while the main turn runs waits for its end.
+  // A compaction may take the rows decisions were raised in from the chat; "Show" then explains.
+  on('session.compact', async ($, e, next) => {
+    const res = await next(e)
+    try {
+      if (e.agentId === undefined && e.trigger !== 'precompute' && res.skip === undefined) {
+        await changeDecisions($, open =>
+          Object.fromEntries(
+            Object.entries(open).map(([id, one]) => [id, one.source === 'tool' && one.anchor !== undefined ? { ...one, isCompacted: true } : one]),
+          ),
+        )
+      }
+    } catch (error) {
+      log($, 'compaction', error)
+    }
+
+    return res
+  })
+
   on('turn.start', async ($, e, next) => {
     try {
       if (e.agentId !== undefined) {
@@ -1304,9 +1335,10 @@ export const register: Register = on => {
                     onPress={() => startNote($, decision.id)}
                   />
                 )}
-                {decision.anchor !== undefined && (
-                  <Button key={`show-${decision.id}`} label="↗ Show" onPress={() => scrollTo($, decision.anchor ?? '', 'center')} />
+                {decision.anchor !== undefined && decision.isAnchorGone !== true && (
+                  <Button key={`show-${decision.id}`} label="↗ Show" onPress={() => showRow($, decision)} />
                 )}
+                {decision.isAnchorGone === true && <Text dimColor>message no longer in the chat</Text>}
                 {decision.source === 'tool' && (
                   <Button
                     key={`dismiss-${decision.id}`}

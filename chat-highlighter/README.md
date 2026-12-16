@@ -14,6 +14,8 @@ Decisions in the pane:
 - The reply a decision was raised in gets a quiet frame (`◆ open decision`). Hovering the decision in the pane lights that frame and the decision's title, and hovering the frame lights the decision. **↗ Show** scrolls to the reply when it is off screen.
 - Open decisions stay with the conversation: a resume brings them back, and a forked session starts with its parent's. Decided, closed or dismissed in one session, a decision leaves the others within a few seconds (through the plugin's store, which sessions share). A session started fresh, without the parent's conversation, has no copy to close.
 
+After a compaction the row a decision was raised in may be gone from the chat: "↗ Show" then says so, and the card shows "message no longer in the chat" in its place. A decision raised again after a compaction anchors at the row it is raised in now.
+
 Claude Desktop: the app marks a session "waiting" in its sidebar when an answer ends with a question, and lifts the mark only for a prompt typed in its own box. So the mod lifts the mark itself, as the row menu's "Mark as completed" does: at the press, before the pick or note is sent, and again when the turn it started ends without a new question. A failed attempt is logged once (debug log).
 
 Not shown: a permission prompt that waits for you still reads as `working` (the engine gives mods no reliable signal for it on Claude Desktop).

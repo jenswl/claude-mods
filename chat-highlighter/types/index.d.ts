@@ -17,6 +17,10 @@ export type Decision = {
   multiSelect?: boolean
   /** The transcript row (requestId) the decision was raised in, once known. */
   anchor?: string
+  /** A compaction of the conversation ran after the decision was raised: its row may be gone from the chat. */
+  isCompacted?: boolean
+  /** "Show" found its row no longer in the chat: the card says so instead of offering it. */
+  isAnchorGone?: boolean
   /** The person's notes on it, oldest first, as sent back into the session. */
   notes?: string[]
   /** A recorded decision's token, shared with its copies in forked sessions: closed in one, it closes in all. */

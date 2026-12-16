@@ -1,6 +1,6 @@
 {
   "name": "chat-highlighter",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "description": "Colors user messages green and question dialogs light yellow, grays out tool output (hidden by default), tracks open decisions (with options and a recommendation) in a pane where recorded decisions and waiting AskUserQuestion dialogs can be answered, with notes, and adds a band above the prompt with a status indicator (working with a running clock, waiting for you, done, interrupted, agents and background commands running), a clickable open-decision badge that shows the pane, and a tool-output toggle.",
   "author": { "name": "Jens Sonnenberg" },
   "license": "MIT",
