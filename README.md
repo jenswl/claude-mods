@@ -6,6 +6,8 @@ Mods for [Claude Code](https://claude.com/claude-code): changes to Claude's own 
 | --- | --- |
 | [open-decisions](open-decisions/) | Tracks the decisions Claude leaves to you in a pane beside the chat, with context, options and a recommendation, answered with one click; plus a status band above the prompt and highlighted user messages. |
 
+[![open-decisions in Claude Desktop: the Open decisions pane beside the chat, with two decisions, their options and a starred recommendation](open-decisions/docs/screenshot.png)](open-decisions/)
+
 ## Install
 
 At the prompt of a Claude Code terminal session:
