@@ -4,6 +4,8 @@ A Claude Code mod that keeps track of what Claude is waiting on you for.
 
 When Claude ends an answer with a decision for you, it records the decision in an **Open decisions** pane beside the chat: a title that reads on its own, the context, the options with what each one does, and Claude's recommendation. You answer with one click, attach a note, or ask a follow-up, even hours later and long after the question scrolled out of view.
 
+![Claude Desktop with the Open decisions pane beside the chat: two decisions, each with context, options, notes and a starred recommendation; the band above the prompt reads "waiting for you" and "2 open decisions"](docs/screenshot.png)
+
 ## What you get
 
 **The decisions pane**
