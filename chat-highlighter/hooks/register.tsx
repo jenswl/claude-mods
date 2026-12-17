@@ -408,6 +408,21 @@ const CLEAR_TRIES = 3
 const CLEAR_WAIT_MS = 1500
 const CLEAR_NOW_MS = 800
 const sentPrompts = new Set<string>()
+
+// Prompts the user wrote: typed, sent from a phone, or the desktop app's own turn.
+const FROM_USER = new Set<string>(['composer', 'bridge', 'sdk', 'unclassified'])
+
+const openReminder = (open: readonly Decision[]) =>
+  [
+    `Open decisions in the user's pane (${TOOL}):`,
+    ...open.map(one => {
+      const options = one.options.map(option => `"${option.label}"`).join(', ')
+      return `- ${one.id}: ${one.title}${options === '' ? '' : ` Options: ${options}.`}`
+    }),
+    'If this message decides or settles one of them, even in other words than the options, close it',
+    'with action "close" as your very first tool call, before any other work, so the pane stops',
+    'offering it. Leave the others open.',
+  ].join('\n')
 let isPaneTurn = false
 let mainTurns = 0
 let isMarkFailureLogged = false
@@ -1056,7 +1071,17 @@ export const register: Register = on => {
   })
 
   // A background task's notification names its task: the command it reports on has ended.
+  // A message the user writes in the chat may settle an open decision: the model reads the open
+  // ones beside it and closes a settled one first, so the pane does not wait for the turn's end.
   on('prompt.submit', async ($, e, next) => {
+    if (FROM_USER.has(e.origin.kind) && e.command === undefined && e.isMeta === undefined && !sentPrompts.has(e.text)) {
+      try {
+        const open = Object.values(await read($, decisions)).filter(one => one.source === 'tool')
+        if (open.length > 0) return next({ ...e, context: [...(e.context ?? []), openReminder(open)] })
+      } catch (error) {
+        log($, 'decisions reminder', error)
+      }
+    }
     if (e.origin.kind === 'task-notification') {
       try {
         const ended = new Set(

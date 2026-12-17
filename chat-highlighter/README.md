@@ -16,6 +16,8 @@ Decisions in the pane:
 
 After a compaction the row a decision was raised in may be gone from the chat: "↗ Show" then says so, and the card shows "message no longer in the chat" in its place. A decision raised again after a compaction anchors at the row it is raised in now.
 
+A decision may also be settled in the chat: a typed reply, or a button the app offers under the answer. While decisions are open, every message you write carries them for Claude (unseen in the chat), with the request to close one it settles as its first step, so the pane does not keep offering it until the turn ends.
+
 Claude Desktop: the app marks a session "waiting" in its sidebar when an answer ends with a question, and lifts the mark only for a prompt typed in its own box. So the mod lifts the mark itself, as the row menu's "Mark as completed" does: at the press, before the pick or note is sent, and again when the turn it started ends without a new question. A failed attempt is logged once (debug log).
 
 Not shown: a permission prompt that waits for you still reads as `working` (the engine gives mods no reliable signal for it on Claude Desktop).

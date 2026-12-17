@@ -996,3 +996,22 @@ describe('notes on decisions', () => {
     expect((await ui.find({ type: 'Text', text: 'Re decision' }))?.props.color).toBe('green')
   })
 })
+
+describe('decisions answered in the chat', () => {
+  test('a message the user writes carries the open decisions for the model; a notification does not', async ($, on) => {
+    const seen: { text: string; context?: readonly string[] }[] = []
+    on('prompt.submit', (_$, e) => {
+      seen.push({ text: e.text, ...(e.context === undefined ? {} : { context: e.context }) })
+      return { text: e.text }
+    })
+    await $.prompt.submit({ text: 'nothing open', origin: { kind: 'composer' }, wait: false } as never)
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [{ id: 'x', title: 'X?', context: 'Why it matters.', options: [{ label: 'a' }, { label: 'b' }] }] })
+    await $.prompt.submit({ text: 'Nimm b', origin: { kind: 'composer' }, wait: false } as never)
+    await $.prompt.submit({ text: 'build done', origin: { kind: 'task-notification' }, wait: false } as never)
+
+    expect(seen[0]).toEqual({ text: 'nothing open' })
+    expect(seen[1]?.context?.[0]).toContain('- x: X? Options: "a", "b".')
+    expect(seen[1]?.context?.[0]).toContain('very first tool call')
+    expect(seen[2]).toEqual({ text: 'build done' })
+  })
+})
