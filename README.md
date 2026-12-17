@@ -4,14 +4,14 @@ Mods for [Claude Code](https://claude.com/claude-code): changes to Claude's own 
 
 | Mod | What it does |
 | --- | --- |
-| [chat-highlighter](chat-highlighter/) | Colors your messages, grays out tool output, and tracks open decisions in a pane you can answer from, with a status band above the prompt. |
+| [open-decisions](open-decisions/) | Tracks the decisions Claude leaves to you in a pane beside the chat, with context, options and a recommendation, answered with one click; plus a status band above the prompt and highlighted user messages. |
 
 ## Install
 
 At the prompt of a Claude Code terminal session:
 
 ```
-/plugin install chat-highlighter --marketplace jenswl/claude-mods
+/plugin install open-decisions --marketplace jenswl/claude-mods
 ```
 
 Answer `Add marketplace?` with `y`, then press Enter for the user scope.
@@ -19,7 +19,7 @@ Answer `Add marketplace?` with `y`, then press Enter for the user scope.
 From a shell instead:
 
 ```
-claude plugin install chat-highlighter --marketplace jenswl/claude-mods
+claude plugin install open-decisions --marketplace jenswl/claude-mods
 ```
 
 Desktop app (where `/plugin` does not run): click + next to the prompt box, then Plugins, Add marketplace with `jenswl/claude-mods`, then Add plugin.

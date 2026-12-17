@@ -1,0 +1,11 @@
+{
+  "name": "open-decisions",
+  "version": "0.14.0",
+  "description": "Tracks the decisions Claude leaves to you in a pane beside the chat, with context, options and a recommendation, answered with one click; plus a status band above the prompt and highlighted user messages.",
+  "author": {
+    "name": "Jens Sonnenberg"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/jenswl/claude-mods",
+  "types": "./types/index.d.ts"
+}

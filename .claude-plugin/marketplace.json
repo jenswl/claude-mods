@@ -1,14 +1,16 @@
 {
   "name": "jenswl-mods",
-  "owner": { "name": "Jens Sonnenberg" },
+  "owner": {
+    "name": "Jens Sonnenberg"
+  },
   "metadata": {
     "description": "Mods for Claude Code: changes to Claude's own interface and behaviour."
   },
   "plugins": [
     {
-      "name": "chat-highlighter",
-      "source": "./chat-highlighter",
-      "description": "Colors your messages, grays out tool output, and tracks open decisions in a pane you can answer from, with a status band above the prompt.",
+      "name": "open-decisions",
+      "source": "./open-decisions",
+      "description": "Tracks the decisions Claude leaves to you in a pane beside the chat, with context, options and a recommendation, answered with one click; plus a status band above the prompt and highlighted user messages.",
       "license": "MIT"
     }
   ]

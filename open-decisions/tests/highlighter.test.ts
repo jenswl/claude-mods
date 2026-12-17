@@ -3,10 +3,10 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 
 import { describeStatus, recommendedIndex } from '../hooks/register'
 
-const PLUGIN = 'chat-highlighter'
+const PLUGIN = 'open-decisions'
 const SURFACES = ['terminal', 'desktop'] as const
 
-const TOOL = 'mcp__chat-highlighter__decisions'
+const TOOL = 'mcp__open-decisions__decisions'
 
 const PANE = {
   title: 'Open decisions',
@@ -991,7 +991,7 @@ describe('notes on decisions', () => {
       plugin: PLUGIN,
       surface: 'terminal',
       component: 'UserMessage',
-      props: { text: 'Re decision', origin: { kind: 'plugin', name: 'chat-highlighter', asUser: true }, isExpanded: false },
+      props: { text: 'Re decision', origin: { kind: 'plugin', name: 'open-decisions', asUser: true }, isExpanded: false },
     })
     expect((await ui.find({ type: 'Text', text: 'Re decision' }))?.props.color).toBe('green')
   })

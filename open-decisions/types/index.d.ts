@@ -35,7 +35,7 @@ export type Phase = 'ready' | 'working' | 'done' | 'aborted' | 'error' | 'refusa
 
 declare module 'claude-code' {
   interface PluginState {
-    'chat-highlighter': {
+    'open-decisions': {
       /** Whether the person asked to see tool output (the toggle's target). */
       showOutput: boolean
       /** Animated 0..1 visibility of tool output; 0 is collapsed to one line. */

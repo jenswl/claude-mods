@@ -33,24 +33,24 @@ const CHOICE_PREFIX = 'Decided'
 
 const PANE = 'decisions'
 const PANE_TITLE = 'Open decisions'
-const TOOL = 'mcp__chat-highlighter__decisions'
+const TOOL = 'mcp__open-decisions__decisions'
 
 // The state scan reads `plugin` and `key` as string literals, so no shared constant here.
-const showOutput = atom({ plugin: 'chat-highlighter', key: 'showOutput' } as const, false)
-const reveal = atom({ plugin: 'chat-highlighter', key: 'reveal' } as const, 0)
-const pulse = atom({ plugin: 'chat-highlighter', key: 'pulse' } as const, 0)
-const decisions = atom({ plugin: 'chat-highlighter', key: 'decisions' } as const, {})
-const panelWanted = atom({ plugin: 'chat-highlighter', key: 'panelWanted' } as const, true)
-const selected = atom({ plugin: 'chat-highlighter', key: 'selected' } as const, '')
-const noting = atom({ plugin: 'chat-highlighter', key: 'noting' } as const, '')
-const staged = atom({ plugin: 'chat-highlighter', key: 'staged' } as const, {})
-const ticked = atom({ plugin: 'chat-highlighter', key: 'ticked' } as const, {})
-const phase = atom({ plugin: 'chat-highlighter', key: 'phase' } as const, 'ready')
-const since = atom({ plugin: 'chat-highlighter', key: 'since' } as const, 0)
-const tick = atom({ plugin: 'chat-highlighter', key: 'tick' } as const, 0)
-const took = atom({ plugin: 'chat-highlighter', key: 'took' } as const, 0)
-const agents = atom({ plugin: 'chat-highlighter', key: 'agents' } as const, [])
-const shells = atom({ plugin: 'chat-highlighter', key: 'shells' } as const, [])
+const showOutput = atom({ plugin: 'open-decisions', key: 'showOutput' } as const, false)
+const reveal = atom({ plugin: 'open-decisions', key: 'reveal' } as const, 0)
+const pulse = atom({ plugin: 'open-decisions', key: 'pulse' } as const, 0)
+const decisions = atom({ plugin: 'open-decisions', key: 'decisions' } as const, {})
+const panelWanted = atom({ plugin: 'open-decisions', key: 'panelWanted' } as const, true)
+const selected = atom({ plugin: 'open-decisions', key: 'selected' } as const, '')
+const noting = atom({ plugin: 'open-decisions', key: 'noting' } as const, '')
+const staged = atom({ plugin: 'open-decisions', key: 'staged' } as const, {})
+const ticked = atom({ plugin: 'open-decisions', key: 'ticked' } as const, {})
+const phase = atom({ plugin: 'open-decisions', key: 'phase' } as const, 'ready')
+const since = atom({ plugin: 'open-decisions', key: 'since' } as const, 0)
+const tick = atom({ plugin: 'open-decisions', key: 'tick' } as const, 0)
+const took = atom({ plugin: 'open-decisions', key: 'took' } as const, 0)
+const agents = atom({ plugin: 'open-decisions', key: 'agents' } as const, [])
+const shells = atom({ plugin: 'open-decisions', key: 'shells' } as const, [])
 
 const NOTE_ROWS = 3
 
@@ -247,7 +247,7 @@ const toast = ($: EngineInterface, text: string) => void $.ui.toast(text)
 
 const log = ($: EngineInterface, what: string, error: unknown) => {
   try {
-    $.ui.log(`chat-highlighter: ${what}: ${errorText(error)}`)
+    $.ui.log(`open-decisions: ${what}: ${errorText(error)}`)
   } catch {
     // nothing left to tell it to
   }
@@ -800,7 +800,7 @@ export const register: Register = on => {
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
 
-    return { sections: [...composed.sections, { id: 'chat-highlighter:decisions', text: GUIDE, scope: 'session' }] }
+    return { sections: [...composed.sections, { id: 'open-decisions:decisions', text: GUIDE, scope: 'session' }] }
   })
 
   on('tool.call', { tool: TOOL }, async ($, e) => {
@@ -863,7 +863,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
     const { origin } = e.props
     const isMine =
-      origin.kind === 'composer' || origin.kind === 'bridge' || (origin.kind === 'plugin' && origin.name === 'chat-highlighter')
+      origin.kind === 'composer' || origin.kind === 'bridge' || (origin.kind === 'plugin' && origin.name === 'open-decisions')
     if (e.props.isExpanded || !isMine) return next(e)
 
     const { Box, Text } = $.ui.resolve(e)
