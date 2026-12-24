@@ -1,5 +1,6 @@
 import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
 
 import { describeStatus, recommendedIndex } from '../hooks/register'
 
@@ -928,7 +929,7 @@ describe('notes on decisions', () => {
     expect(toasts.at(-1)).toBe('Sent: b + note')
   })
 
-  test('while a turn runs the pane says a pick waits for its end, and a subagent\'s turn does not count', async ($, on) => {
+  test('while a turn runs the pane says a pick waits for its next step, and a subagent\'s turn does not count', async ($, on) => {
     const clock = mock.clock(on)
     panes(on)
     const toasts: string[] = []
@@ -950,7 +951,7 @@ describe('notes on decisions', () => {
     await $.turn.start({ turnId: 't1', text: '' } as never)
     expect(await pane.find({ type: 'Text', text: /⏳ Claude is working/ })).toBeDefined()
     await pane.press({ key: 'pick-x-0' })
-    expect(toasts.at(-1)).toBe('Queued: a. Sent when the turn ends.')
+    expect(toasts.at(-1)).toBe('Queued: a. Claude gets it with its next step.')
 
     // A subagent ending leaves the main turn running.
     await $.turn.complete({ turnId: 'a1', agentId: 'sub-1', reason: 'answer', durationMs: 1, answer: '', isAborted: false } as never)
@@ -994,6 +995,313 @@ describe('notes on decisions', () => {
       props: { text: 'Re decision', origin: { kind: 'plugin', name: 'open-decisions', asUser: true }, isExpanded: false },
     })
     expect((await ui.find({ type: 'Text', text: 'Re decision' }))?.props.color).toBe('green')
+  })
+})
+
+describe('answers given while Claude works', () => {
+  const X = { id: 'x', title: 'X?', context: 'Why it matters.', options: [{ label: 'a' }] }
+  const Y = { id: 'y', title: 'Y?', context: 'Why it matters.', options: [{ label: 'b' }] }
+  const WAITS = /on the way to Claude/
+
+  // Both decisions open in the pane; `enter` answers each prompt of the plugin's as the engine would.
+  const session = async ($: Engine, on: On, enter: (text: string) => unknown = text => ({ text })) => {
+    const clock = mock.clock(on)
+    const shown = panes(on)
+    const store = new Map<string, unknown>()
+    const sent: { text: string; asUser?: true }[] = []
+    const toasts: string[] = []
+    on('store.get', (_$, e) => ({ value: store.get(e.key) }))
+    on('store.set', (_$, e) => {
+      store.set(e.key, e.value)
+      return { value: undefined }
+    })
+    on('store.delete', (_$, e) => {
+      store.delete(e.key)
+      return { value: undefined }
+    })
+    on('store.keys', () => ({ value: [...store.keys()] }))
+    on('session.id', () => ({ value: 's1' }))
+    on('session.start', (_$, e) => ({ cwd: e.cwd }))
+    on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+    on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    on('classic.PostToolBatch', () => ({}))
+    on('prompt.submit', (_$, e) => {
+      sent.push({ text: e.text, asUser: e.origin.kind === 'plugin' ? e.origin.asUser : undefined })
+      return enter(e.text) as { text: string }
+    })
+    on('ui.toast', (_$, e) => {
+      toasts.push(String(e.text))
+      return { value: undefined }
+    })
+    on('ui.focus', () => ({}))
+    await $.tool.call({ tool: TOOL, action: 'open', decisions: [X, Y] })
+    await clock.settle()
+    const pane = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'Pane', requestId: 'decisions', props: PANE })
+    const note = async (id: string, text: string) => {
+      await pane.press({ key: `note-${id}` })
+      await pane.input({ key: 'note', text })
+    }
+
+    return { clock, shown, store, sent, toasts, pane, note }
+  }
+
+  const begin = ($: Engine, text = 'typed') => $.turn.start({ turnId: 't1', text } as never)
+  const finish = ($: Engine, reason = 'answer') =>
+    $.turn.complete({ turnId: 't1', reason, durationMs: 1, answer: 'Done.', isAborted: reason === 'aborted' } as never)
+  // The calls of one step are done, the main conversation's or those of the subagent named.
+  const step = ($: Engine, agent?: string) =>
+    $.classic.PostToolBatch({ tool_calls: [], ...(agent === undefined ? {} : { agent_id: agent }) } as never)
+
+  test('a pick goes in with the main conversation\'s next step, and shows as waiting until then', async ($, on) => {
+    const { clock, store, sent, pane } = await session($, on)
+    const band = await $.ui.mount({ plugin: PLUGIN, surface: 'desktop', component: 'AbovePrompt', requestId: 'band', props: BAND })
+    await begin($)
+    await pane.press({ key: 'pick-y-0' })
+    await clock.settle()
+    expect(sent).toEqual([])
+    expect(await pane.find({ type: 'Text', text: WAITS })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: '   Y? b' })).toBeDefined()
+    expect(await band.find({ key: 'decisions' })).toMatchObject({ props: { label: '◆ 1 open decision · ⏳ 1 answer on the way' } })
+    expect(store.has('waiting:s1')).toBe(true)
+
+    // A subagent's step carries nothing to the main conversation.
+    await step($, 'sub-1')
+    await clock.settle()
+    expect(sent).toEqual([])
+
+    await step($)
+    await clock.settle()
+    expect(sent).toEqual([{ text: 'Decided "Y?" (y): b', asUser: true }])
+    expect(await pane.find({ type: 'Text', text: WAITS })).toBeUndefined()
+    expect(await band.find({ key: 'decisions' })).toMatchObject({ props: { label: '◆ 1 open decision' } })
+    expect([...store.keys()]).toEqual([expect.stringMatching(/^closed:/)])
+
+    // Neither a later step nor the turn's end sends it again.
+    await step($)
+    await finish($)
+    await clock.advance(5000)
+    expect(sent).toHaveLength(1)
+  })
+
+  test('a turn that ends before its next step sends all that waits in one prompt', async ($, on) => {
+    const { clock, shown, sent, pane, note } = await session($, on)
+    await begin($)
+    await note('x', 'Why not both?')
+    await pane.press({ key: 'send-x' })
+    await note('y', 'only if cheap')
+    await pane.press({ key: 'pick-y-0' })
+    await pane.press({ key: 'pick-x-0' })
+    await clock.settle()
+    expect(sent).toEqual([])
+    // Nothing is open any more, yet the pane stays for what waits.
+    expect(shown.has('decisions')).toBe(true)
+
+    await finish($)
+    await clock.settle()
+    const text = 'Re decision "X?" (x): Why not both?\n\nDecided "Y?" (y): b\nNote: only if cheap\n\nDecided "X?" (x): a'
+    expect(sent).toEqual([{ text, asUser: true }])
+    expect(shown.has('decisions')).toBe(false)
+  })
+
+  test('a pick at the very moment the turn ends goes in once', async ($, on) => {
+    const { clock, sent, pane } = await session($, on)
+    await begin($)
+    await Promise.all([pane.press({ key: 'pick-y-0' }), finish($)])
+    await clock.settle()
+    expect(sent.map(one => one.text)).toEqual(['Decided "Y?" (y): b'])
+
+    await begin($)
+    await Promise.all([finish($), pane.press({ key: 'pick-x-0' })])
+    await clock.settle()
+    expect(sent.map(one => one.text)).toEqual(['Decided "Y?" (y): b', 'Decided "X?" (x): a'])
+  })
+
+  test('a sent note joins its decision once Claude got it', async ($, on) => {
+    const { clock, sent, toasts, pane, note } = await session($, on)
+    await begin($)
+    await note('x', 'What does a cost?\nRoughly.')
+    await pane.press({ key: 'send-x' })
+    await clock.settle()
+    expect(toasts.at(-1)).toBe('Note queued, decision stays open. Claude gets it with its next step.')
+    expect(await pane.find({ type: 'Text', text: '   X? ✎ What does a cost?' })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: '   ✎ What does a cost?' })).toBeUndefined()
+
+    await step($)
+    await clock.settle()
+    expect(sent).toEqual([{ text: 'Re decision "X?" (x): What does a cost?\nRoughly.', asUser: true }])
+    expect(await pane.find({ type: 'Text', text: WAITS })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: '   ✎ What does a cost?' })).toBeDefined()
+    expect(await pane.find({ key: 'pick-x-0' })).toBeDefined()
+  })
+
+  test('the tool names what is answered already, and does not open it again until Claude got it', async ($, on) => {
+    const { clock, pane, note } = await session($, on)
+    const again = { ...Y, title: 'Y, once more?' }
+    await begin($)
+    await pane.press({ key: 'pick-y-0' })
+    await note('x', 'Why?')
+    await pane.press({ key: 'send-x' })
+    const answered = 'Answered by the user, on its way to the main conversation as a message; do not ask again:'
+    expect((await $.tool.call({ tool: TOOL, action: 'open', decisions: [again] })).result).toBe(
+      `Open decisions:\n- x: X?\n${answered}\n- y: Y? (the choice)\n- x: X? (a note)`,
+    )
+    expect(await pane.find({ key: 'pick-y-0' })).toBeUndefined()
+
+    await step($)
+    await clock.settle()
+    expect((await $.tool.call({ tool: TOOL, action: 'open', decisions: [again] })).result).toBe('Open decisions:\n- x: X?\n- y: Y, once more?')
+    expect(await pane.find({ key: 'pick-y-0' })).toBeDefined()
+  })
+
+  test('a stopped turn brings the pick back with its note, to be picked again', async ($, on) => {
+    let isStopped = true
+    const { clock, store, sent, toasts, pane, note } = await session($, on, text => (isStopped ? { drop: 'the session was stopped' } : { text }))
+    await begin($)
+    await note('y', 'only if cheap')
+    await pane.press({ key: 'pick-y-0' })
+    await finish($, 'aborted')
+    await clock.settle()
+    expect(toasts.at(-1)).toBe('Not sent: the session was stopped')
+    expect(await pane.find({ type: 'Text', text: WAITS })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: '   ✎ ready: only if cheap' })).toBeDefined()
+    expect([...store.keys()]).toEqual([])
+
+    isStopped = false
+    await pane.press({ key: 'pick-y-0' })
+    await clock.settle()
+    expect(sent.at(-1)?.text).toBe('Decided "Y?" (y): b\nNote: only if cheap')
+    expect(await pane.find({ key: 'pick-y-0' })).toBeUndefined()
+  })
+
+  test('a prompt the running turn does not take is made again when it ends', async ($, on) => {
+    let isRefused = true
+    const { clock, sent, pane } = await session($, on, text => {
+      if (isRefused) throw new Error('not now')
+      return { text }
+    })
+    await begin($)
+    await pane.press({ key: 'pick-y-0' })
+    await step($)
+    await clock.settle()
+    expect(sent).toHaveLength(1)
+    expect(await pane.find({ type: 'Text', text: WAITS })).toBeDefined()
+
+    isRefused = false
+    await finish($)
+    await clock.settle()
+    expect(sent).toHaveLength(2)
+    expect(await pane.find({ type: 'Text', text: WAITS })).toBeUndefined()
+  })
+
+  test('quick picks in an idle session: the first starts the turn, the others go in with its first step', async ($, on) => {
+    const entering: (() => void)[] = []
+    const { clock, sent, toasts, pane, note } = await session($, on, text => new Promise(resolve => entering.push(() => resolve({ text }))))
+    void pane.press({ key: 'pick-y-0' })
+    await clock.settle()
+    await note('x', 'Why?')
+    await pane.press({ key: 'send-x' })
+    await pane.press({ key: 'pick-x-0' })
+    expect(toasts.at(-1)).toBe('Queued: a. Claude gets it with its next step.')
+    expect(sent.map(one => one.text)).toEqual(['Decided "Y?" (y): b'])
+
+    await begin($, 'Decided "Y?" (y): b')
+    entering[0]?.()
+    await clock.settle()
+    expect(sent).toHaveLength(1)
+    await step($)
+    await clock.settle()
+    expect(sent.at(-1)?.text).toBe('Re decision "X?" (x): Why?\n\nDecided "X?" (x): a')
+    entering[1]?.()
+    await clock.settle()
+    expect(await pane.find({ type: 'Text', text: WAITS })).toBeUndefined()
+  })
+
+  test('a double click is one answer', async ($, on) => {
+    const { clock, sent, pane } = await session($, on)
+    await Promise.all([pane.press({ key: 'pick-y-0' }), pane.press({ key: 'pick-y-0' })])
+    await clock.settle()
+    expect(sent).toHaveLength(1)
+  })
+
+  test('answers still waiting when the process ended go in once after a restart', async ($, on) => {
+    const { clock, store, sent, pane } = await session($, on)
+    const kept = (one: typeof X, key: string) => ({ ...one, source: 'tool', key })
+    const others = [{ decision: kept(X, 'k-other'), pick: 'a', note: '', at: 0 }]
+    store.set('waiting:s1', [
+      { decision: kept(Y, 'k-y'), pick: 'b', note: 'only if cheap', at: 0 },
+      { decision: kept({ ...X, id: 'z' }, 'k-z'), pick: 'a', note: '', at: 0 },
+      { decision: kept(X, 'k-x'), note: 'Why?', at: 0 },
+    ])
+    // This one had arrived, and another session's are not this one's to send.
+    store.set('closed:k-z', 0)
+    store.set('waiting:s2', others)
+    const start = () => $.session.start({ cwd: '.', surface: 'desktop', isInteractive: true } as never)
+    await start()
+    await clock.settle()
+    expect(sent).toEqual([{ text: 'Decided "Y?" (y): b\nNote: only if cheap\n\nRe decision "X?" (x): Why?', asUser: true }])
+    expect(await pane.find({ key: 'pick-y-0' })).toBeUndefined()
+    expect(await pane.find({ key: 'pick-x-0' })).toBeDefined()
+    expect(store.has('waiting:s1')).toBe(false)
+    expect(store.get('waiting:s2')).toEqual(others)
+    expect(store.has('closed:k-y')).toBe(true)
+
+    await start()
+    await clock.settle()
+    expect(sent).toHaveLength(1)
+  })
+
+  test('/clear drops what waits', async ($, on) => {
+    const { clock, store, sent, pane } = await session($, on)
+    await begin($)
+    await pane.press({ key: 'pick-y-0' })
+    await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+    await begin($)
+    await finish($)
+    await clock.settle()
+    expect(sent).toEqual([])
+    expect(store.has('waiting:s1')).toBe(false)
+  })
+
+  // The engine takes the press for the person's own turn only while it runs.
+  test('an idle pick goes in before its press is over, however long the desktop takes to lift its mark', async ($, on) => {
+    const order: string[] = []
+    const lift: (() => void)[] = []
+    on('mcp.call', () => new Promise(resolve => lift.push(() => resolve({ value: { content: [], isError: false } }))))
+    const { clock, toasts, pane } = await session($, on, text => {
+      order.push(`${text.slice(-1)} after ${toasts.length} toasts`)
+      return { text }
+    })
+    const first = pane.press({ key: 'pick-y-0' })
+    await clock.settle()
+    expect(order).toEqual([])
+    lift[0]?.()
+    await first
+    expect(order).toEqual(['b after 0 toasts'])
+    expect(toasts).toEqual(['Sent: b'])
+
+    // The mark's call hangs: the pick does not wait for it.
+    const second = pane.press({ key: 'pick-x-0' })
+    await clock.advance(1000)
+    await second
+    expect(order).toEqual(['b after 0 toasts', 'a after 1 toasts'])
+  })
+
+  test('the turn that took an answer lifts the desktop\'s waiting mark when it ends', async ($, on) => {
+    let marks = 0
+    on('mcp.call', () => {
+      marks += 1
+      return { value: { content: [], isError: false } }
+    })
+    const { clock, pane } = await session($, on)
+    await begin($)
+    await pane.press({ key: 'pick-y-0' })
+    await step($)
+    await clock.settle()
+    expect(marks).toBe(0)
+    await finish($)
+    await clock.advance(2000)
+    expect(marks).toBe(1)
   })
 })
 

@@ -11,6 +11,7 @@ When Claude ends an answer with a decision for you, it records the decision in a
 **The decisions pane**
 
 - One card per open decision, with numbered options and the recommended one starred. Pick with a click or the digit keys, move between decisions with `j`/`k`, and write a note with `n`.
+- You can answer while Claude is still working. The pick or note reaches it in the running turn, as soon as the tool calls under way are done; if the turn ends first, everything you answered goes in as one message. Until then the pane and the band show `⏳ N answers on the way`, Claude knows not to ask again, and a restart does not lose it.
 - Claude has to give every decision a context and a title that names its subject. A decision without context is refused, so nothing reads as "Go with variant B?".
 - Questions Claude asks through its own question dialog land in the pane too, and you can answer them from either place.
 - The reply a decision came from gets a quiet frame. Hovering a card lights its reply, hovering the reply lights its card, and **↗ Show** scrolls to it.
@@ -35,6 +36,8 @@ Your own messages are drawn green and question dialogs get a light-yellow frame,
 
 ## Limits
 
+- A long command, or a subagent Claude waits for, holds back an answer given meanwhile until it is done. If you stop the turn, what was still on the way is not sent: the decision opens again, with your note.
+- Only an answer given while Claude is idle counts as a turn of your own. One given while it works does not, so Claude Desktop may refuse what needs your own turn, such as starting a new session.
 - A permission prompt waiting for you still shows as `working`, because the plugin API gives mods no reliable signal for it on Claude Desktop.
 - The mod uses Claude Code's function-hooks plugin API, which is in early access and may change between releases.
 

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Decision, DecisionOption, OpenDecisions, Phase } from '../types'
+import type { Answer, Decision, DecisionOption, OpenDecisions, Phase } from '../types'
 
 type Rgb = readonly [number, number, number]
 
@@ -27,6 +27,7 @@ const MAX_NOTES = 5
 const MAX_AGENTS = 50
 const SYNC_MS = 5000
 const CLOSED_PREFIX = 'closed:'
+const WAITING_PREFIX = 'waiting:'
 const CLOSED_KEEP_MS = 30 * 24 * 60 * 60 * 1000
 const NOTE_PREFIX = 'Re decision'
 const CHOICE_PREFIX = 'Decided'
@@ -44,6 +45,7 @@ const panelWanted = atom({ plugin: 'open-decisions', key: 'panelWanted' } as con
 const selected = atom({ plugin: 'open-decisions', key: 'selected' } as const, '')
 const noting = atom({ plugin: 'open-decisions', key: 'noting' } as const, '')
 const staged = atom({ plugin: 'open-decisions', key: 'staged' } as const, {})
+const waiting = atom({ plugin: 'open-decisions', key: 'waiting' } as const, [])
 const ticked = atom({ plugin: 'open-decisions', key: 'ticked' } as const, {})
 const phase = atom({ plugin: 'open-decisions', key: 'phase' } as const, 'ready')
 const since = atom({ plugin: 'open-decisions', key: 'since' } as const, 0)
@@ -82,7 +84,11 @@ const GUIDE = [
   `A message starting with "${CHOICE_PREFIX}" is the user's choice of one option, picked in the pane; the`,
   'decision is closed already. Act on the choice. A "Note:" part after it is the user\'s note on that',
   'choice and belongs to it.',
+  'One message may carry several of these, and it may arrive while you work, beside a tool result. The tool',
+  'names what the user has answered and you have not read yet: do not ask that again.',
 ].join('\n')
+
+const ANSWERED = 'Answered by the user, on its way to the main conversation as a message; do not ask again:'
 
 type Animated = 'reveal' | 'pulse'
 
@@ -292,7 +298,8 @@ const isPaneOpen = async ($: EngineInterface) => (await $.ui.panes()).some(pane 
 const syncPane = async ($: EngineInterface, before: number, isAdded: boolean) => {
   try {
     if (isAdded) await update($, panelWanted, () => true)
-    const count = Object.keys(await read($, decisions)).length
+    // An answer on its way keeps the pane: it shows that Claude has not got it yet.
+    const count = Object.keys(await read($, decisions)).length + pending.length
     const isWanted = await read($, panelWanted)
     const isOpen = await isPaneOpen($)
     if (count > 0 && isWanted && !isOpen) await $.ui.open({ id: PANE, title: PANE_TITLE })
@@ -372,10 +379,33 @@ const syncClosed = async ($: EngineInterface) => {
 const pruneClosed = async ($: EngineInterface) => {
   const now = await $.clock.now()
   for (const key of await $.store.keys()) {
-    if (!key.startsWith(CLOSED_PREFIX)) continue
-    const at = await $.store.get(key)
+    if (!key.startsWith(CLOSED_PREFIX) && !key.startsWith(WAITING_PREFIX)) continue
+    const kept = await $.store.get(key)
+    const at = Array.isArray(kept) ? (kept[0] as Answer | undefined)?.at : kept
     if (typeof at !== 'number' || now - at > CLOSED_KEEP_MS) await $.store.delete(key)
   }
+}
+
+// What the person answered and Claude has not got yet. The list here decides, the state draws it, and
+// the store brings it back after a restart: state kept with the conversation is only written when a
+// turn ends, and the engine's own queue is lost with the process.
+let pending: readonly Answer[] = []
+// Those among them whose prompt was made and has not entered the conversation yet.
+const inFlight = new Set<Answer>()
+// The decisions picked here, by their token.
+const picked = new Set<string>()
+
+const changeWaiting = async ($: EngineInterface, change: (list: readonly Answer[]) => readonly Answer[]) => {
+  const before = pending.length
+  pending = change(pending)
+  try {
+    await update($, waiting, () => [...pending])
+    const key = `${WAITING_PREFIX}${await $.session.id()}`
+    await (pending.length === 0 ? $.store.delete(key) : $.store.set(key, [...pending]))
+  } catch (error) {
+    log($, 'waiting answers', error)
+  }
+  await syncPane($, before, false)
 }
 
 const dismiss = async ($: EngineInterface, decision: Decision) => {
@@ -393,10 +423,6 @@ const moveSelection = async ($: EngineInterface, by: 1 | -1) => {
   await update($, selected, () => next)
 }
 
-// A plugin's prompt enters once the session is idle, so a press never waits for it: the
-// wait would run the press past its budget and swallow the toast saying what was sent.
-// `onSent` runs once the prompt went in, `onDropped` when it was refused, so a pick or note
-// that never reached the session is not lost.
 // Claude Desktop marks a session "waiting" (needs input) when an answer ends with a question,
 // and lifts it only for a prompt typed in its own box: a pick or note sent from the pane leaves
 // the old question standing. So the mod acknowledges the mark itself, as the row menu's "Mark
@@ -454,33 +480,136 @@ const clearWaiting = async ($: EngineInterface) => {
   }
 }
 
+const answerText = ({ decision, pick, note }: Answer) =>
+  pick === undefined
+    ? `${NOTE_PREFIX} "${decision.title}" (${decision.id}): ${note}`
+    : `${CHOICE_PREFIX} "${decision.title}" (${decision.id}): ${pick}${note === '' ? '' : `\nNote: ${note}`}`
+
+const consentText = ({ decision, pick, note }: Answer) =>
+  pick === undefined
+    ? `The user sent a note on "${decision.title}" from the Open decisions pane`
+    : `The user picked "${pick}"${note === '' ? '' : ' with a note'} for "${decision.title}" in the Open decisions pane`
+
+// The prompt is in the conversation. A pick is recorded as closed before it leaves the waiting ones,
+// so a restart between the two does not send it again; a note joins its decision's sent notes.
+const arrived = async ($: EngineInterface, sent: readonly Answer[]) => {
+  // A running turn took them: its end settles the desktop's mark, as that of a turn they started does.
+  if (isTurnRunning) isPaneTurn = true
+  await markClosed($, sent.filter(one => one.pick !== undefined).map(one => one.decision))
+  for (const { decision, pick, note } of sent) {
+    if (pick !== undefined) continue
+    await update(
+      $,
+      decisions,
+      open => {
+        const current = open[decision.id]
+        if (current === undefined) return open
+        return { ...open, [decision.id]: { ...current, notes: [...(current.notes ?? []), note].slice(-MAX_NOTES) } }
+      },
+      { lasts: 'transcript' },
+    )
+  }
+  await changeWaiting($, list => list.filter(one => !sent.includes(one)))
+}
+
+// The prompt was refused (a Stop, a hook): a pick's decision opens again, and its note is ready again.
+const refused = async ($: EngineInterface, sent: readonly Answer[], why: string) => {
+  toast($, `Not sent: ${why}`)
+  for (const { decision } of sent) picked.delete(decision.key ?? '')
+  const back = sent.filter(one => one.pick !== undefined).map(one => [one.decision.id, one.decision] as const)
+  if (back.length > 0) await changeDecisions($, open => ({ ...Object.fromEntries(back.filter(([id]) => !(id in open))), ...open }))
+  await update($, staged, current => {
+    const ready = { ...current }
+    for (const { decision: { id }, note } of [...sent].reverse()) {
+      if (note !== '') ready[id] = ready[id] === undefined ? note : `${note}\n${ready[id]}`
+    }
+    return ready
+  })
+  await changeWaiting($, list => list.filter(one => !sent.includes(one)))
+}
+
 // `consent` names the person's press the prompt answers: without it the turn counts as the
 // plugin's, not theirs, and the app refuses what needs the person's own turn (a new session).
-const send = (
-  $: EngineInterface,
-  text: string,
-  consent: string,
-  onSent: () => Promise<unknown>,
-  onDropped: () => Promise<unknown>,
-) => {
-  const dropped = (why: string) => {
-    toast($, `Not sent: ${why}`)
-    onDropped().catch(error => log($, 'restore after a dropped prompt', error))
-  }
+// The engine takes it only while the press runs and only for a prompt that waits for idle; without
+// it, `wait: false` lets the prompt into a running turn, beside the results of its tool calls.
+// The call resolves once the prompt entered, so nobody waits for it.
+const submit = ($: EngineInterface, sent: readonly Answer[], consent?: string) => {
+  if (sent.length === 0) return
+  for (const one of sent) inFlight.add(one)
+  const text = sent.map(answerText).join('\n\n')
   sentPrompts.add(text)
   for (const old of sentPrompts) {
     if (sentPrompts.size <= MAX_SENT) break
     sentPrompts.delete(old)
   }
-  // The press comes while the session waits: lift the mark first, then send; never held long.
-  const cleared = isTurnRunning ? Promise.resolve() : Promise.race([markCompleted($), $.clock.sleep(CLEAR_NOW_MS)])
-  cleared.then(() => $.prompt.submit({ text, asUser: true, consent })).then(
-    sent => {
-      if (sent.drop !== undefined) return dropped(sent.drop)
-      onSent().catch(error => log($, 'after a sent prompt', error))
-    },
-    (error: unknown) => dropped(errorText(error)),
-  )
+  $.prompt
+    .submit(consent === undefined ? { text, asUser: true, wait: false } : { text, asUser: true, consent })
+    .then(
+      result => (result.drop === undefined ? arrived($, sent) : refused($, sent, result.drop)),
+      // A call the running turn does not take is made again when it ends.
+      (error: unknown) => (isTurnRunning ? hold($) : refused($, sent, errorText(error))),
+    )
+    .catch(error => log($, 'after a sent prompt', error))
+    .finally(() => {
+      for (const one of sent) inFlight.delete(one)
+      if (!isTurnRunning) letGo?.()
+    })
+}
+
+// The engine starts a turn of its own for each prompt still queued when a turn ends, so answers given
+// meanwhile wait here and go in as one. A hook the turn stands still for may not make the call, so
+// the hook only lets go, and what follows is still the press's own work.
+let letGo: (() => void) | undefined
+const hold = ($: EngineInterface) => {
+  if (letGo !== undefined) return
+  void new Promise<void>(resolve => {
+    letGo = resolve
+  }).then(() => {
+    letGo = undefined
+    submit($, pending.filter(one => !inFlight.has(one)))
+  })
+}
+
+// Sends a pick or note as the person's own words: at once when the session is idle, else with
+// Claude's next step. Resolves whether it waits for that.
+const deliver = async ($: EngineInterface, answer: Answer) => {
+  // Claimed before the first wait: a press right behind this one waits for the turn it starts.
+  const isIdle = !isTurnRunning && inFlight.size === 0
+  if (isIdle) inFlight.add(answer)
+  else hold($)
+  try {
+    await changeWaiting($, list => [...list, answer])
+    if (answer.pick !== undefined) await changeDecisions($, removeDecisions([answer.decision.id]))
+    // The press comes while the session waits: lift the mark first, then send; never held long.
+    if (isIdle) await Promise.race([markCompleted($), $.clock.sleep(CLEAR_NOW_MS)])
+  } catch (error) {
+    log($, 'answer', error)
+  }
+  if (!isIdle) return true
+  if (isTurnRunning) {
+    // A turn began meanwhile (a notification, a typed prompt).
+    inFlight.delete(answer)
+    hold($)
+    return true
+  }
+  submit($, [answer], consentText(answer))
+  return false
+}
+
+// Answers a restart or a reload caught on their way go in now. A pick recorded as closed had arrived;
+// any other's card may be back, since the conversation was last kept before the press.
+const resendWaiting = async ($: EngineInterface) => {
+  const kept = await $.store.get(`${WAITING_PREFIX}${await $.session.id()}`)
+  if (!Array.isArray(kept)) return
+  const left: Answer[] = []
+  for (const answer of kept as Answer[]) {
+    const { key } = answer.decision
+    const isClosed = answer.pick !== undefined && key !== undefined && (await $.store.get(`${CLOSED_PREFIX}${key}`)) !== undefined
+    if (!isClosed) left.push(answer)
+  }
+  await changeWaiting($, list => [...left, ...list])
+  await changeDecisions($, removeDecisions(left.filter(one => one.pick !== undefined).map(one => one.decision.id)))
+  submit($, left)
 }
 
 const withNote = (answer: string, note: string) =>
@@ -534,8 +663,6 @@ const toggleTick = async ($: EngineInterface, decision: Decision, label: string)
   })
 }
 
-const isWorking = async ($: EngineInterface) => (await read($, phase)) === 'working'
-
 // Picking an option answers the decision, with the ready note as its note:
 // a recorded one goes into the session as the person's choice, a dialog question to its
 // call. Either leaves the pane at once. On a multi-select question a pick ticks.
@@ -544,22 +671,13 @@ const choose = async ($: EngineInterface, decision: Decision, option: DecisionOp
   const note = await takeStaged($, decision.id)
   if (decision.source === 'ask') return answerAsk($, decision, withNote(option.label, note))
 
-  const label = bareLabel(option.label)
-  await changeDecisions($, removeDecisions([decision.id]))
-  // A pick whose prompt is refused comes back, with its note ready again.
-  const restore = async () => {
-    await changeDecisions($, open => (decision.id in open ? open : { ...open, [decision.id]: decision }))
-    if (note !== '') await update($, staged, current => (decision.id in current ? current : { ...current, [decision.id]: note }))
-  }
-  send(
-    $,
-    `${CHOICE_PREFIX} "${decision.title}" (${decision.id}): ${label}${note === '' ? '' : `\nNote: ${note}`}`,
-    `The user picked "${label}"${note === '' ? '' : ' with a note'} for "${decision.title}" in the Open decisions pane`,
-    () => markClosed($, [decision]),
-    restore,
-  )
-  const what = note === '' ? label : `${label} + note`
-  toast($, (await isWorking($)) ? `Queued: ${what}. Sent when the turn ends.` : `Sent: ${what}`)
+  // The card stays for a moment after the press: a double click is one answer.
+  if (decision.key !== undefined && picked.has(decision.key)) return
+  picked.add(decision.key ?? '')
+  const pick = bareLabel(option.label)
+  const isWaiting = await deliver($, { decision, pick, note, at: Date.now() })
+  const what = note === '' ? pick : `${pick} + note`
+  toast($, isWaiting ? `Queued: ${what}. Claude gets it with its next step.` : `Sent: ${what}`)
 }
 
 const answerTicked = async ($: EngineInterface, decision: Decision) => {
@@ -587,31 +705,15 @@ const sendNote = async ($: EngineInterface, decision: Decision) => {
   if (decision.source === 'ask') return answerTicked($, decision)
   const note = await takeStaged($, decision.id)
   if (note === '') return
-  // The note joins the decision's sent notes once it went in; refused, it is ready again.
-  const keep = () =>
-    update(
-      $,
-      decisions,
-      open => {
-        const current = open[decision.id]
-        if (current === undefined) return open
-        return { ...open, [decision.id]: { ...current, notes: [...(current.notes ?? []), note].slice(-MAX_NOTES) } }
-      },
-      { lasts: 'transcript' },
-    )
-  const restore = () => update($, staged, current => (decision.id in current ? current : { ...current, [decision.id]: note }))
-  send(
-    $,
-    `${NOTE_PREFIX} "${decision.title}" (${decision.id}): ${note}`,
-    `The user sent a note on "${decision.title}" from the Open decisions pane`,
-    keep,
-    restore,
-  )
-  toast($, (await isWorking($)) ? 'Note queued, decision stays open. Sent when the turn ends.' : 'Note sent, decision stays open.')
+  const isWaiting = await deliver($, { decision, note, at: Date.now() })
+  toast($, isWaiting ? 'Note queued, decision stays open. Claude gets it with its next step.' : 'Note sent, decision stays open.')
 }
 
 // A note keeps its line breaks; each line is drawn under the one before it.
 const noteLines = (note: string) => note.split('\n').map((line, n) => `   ${n === 0 ? '✎' : ' '} ${line}`)
+
+const waitingLine = ({ decision, pick, note }: Answer) =>
+  `   ${decision.title} ${[...(pick === undefined ? [] : [pick]), ...(note === '' ? [] : [`✎ ${note.split('\n')[0]}`])].join(' + ')}`
 
 const text = (value: unknown, max: number) =>
   typeof value === 'string' && value.trim() !== '' ? value.trim().slice(0, max) : undefined
@@ -766,6 +868,11 @@ export const register: Register = on => {
     } catch (error) {
       log($, 'decision sync', error)
     }
+    try {
+      await resendWaiting($)
+    } catch (error) {
+      log($, 'waiting answers', error)
+    }
 
     return next(e)
   })
@@ -780,6 +887,9 @@ export const register: Register = on => {
         asking.clear()
         seenRows.clear()
         lastRow = undefined
+        pending = []
+        inFlight.clear()
+        await update($, waiting, () => [])
         await update($, decisions, () => ({}))
         await update($, staged, () => ({}))
         await update($, ticked, () => ({}))
@@ -789,6 +899,7 @@ export const register: Register = on => {
         await update($, phase, () => 'ready')
         await update($, panelWanted, () => true)
         if (await isPaneOpen($)) await $.ui.close({ id: PANE })
+        await $.store.delete(`${WAITING_PREFIX}${e.sessionId}`)
       } catch (error) {
         log($, 'clear', error)
       }
@@ -819,6 +930,8 @@ export const register: Register = on => {
       await changeDecisions($, open => {
         const nextOpen = { ...open }
         for (const decision of added) {
+          // The person picked already and Claude has not read it: opened again, they would decide it twice.
+          if (pending.some(one => one.pick !== undefined && one.decision.id === decision.id)) continue
           const before = open[decision.id]
           nextOpen[decision.id] = {
             ...decision,
@@ -842,8 +955,14 @@ export const register: Register = on => {
 
     // A plugin tool's result is text (or content blocks) for the model, never an object.
     const listed = open.map(({ id, title }) => `- ${id}: ${title}`).join('\n')
+    const answered = pending.map(({ decision: { id, title }, pick }) => `- ${id}: ${title} (${pick === undefined ? 'a note' : 'the choice'})`)
 
-    return { result: open.length === 0 ? 'No open decisions.' : `Open decisions:\n${listed}` }
+    return {
+      result: [
+        open.length === 0 ? 'No open decisions.' : `Open decisions:\n${listed}`,
+        ...(answered.length === 0 ? [] : [ANSWERED, ...answered]),
+      ].join('\n'),
+    }
   }).catch((_$, e) => ({
     deny: `The decisions pane failed (${String((e as { action?: unknown }).action)}); ask the user in prose instead.`,
   }))
@@ -1098,8 +1217,16 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // A step's tool calls are done and the next request is about to be made: what waits goes along with
+  // it. The main conversation's alone: a subagent's step carries no message to it.
+  on('classic.PostToolBatch', (_$, e, next) => {
+    if (e.agent_id === undefined) letGo?.()
+
+    return next(e)
+  })
+
   // The status line follows the main conversation's turns; a subagent's or teammate's turn
-  // only counts as an agent running. A pick made while the main turn runs waits for its end.
+  // only counts as an agent running.
   // A compaction may take the rows decisions were raised in from the chat; "Show" then explains.
   on('session.compact', async ($, e, next) => {
     const res = await next(e)
@@ -1149,6 +1276,8 @@ export const register: Register = on => {
       } else {
         stopTicker()
         isTurnRunning = false
+        // No step followed: what still waits starts the next turn, all of it in one prompt.
+        letGo?.()
         if (isPaneTurn && e.reason === 'answer' && !endsWithQuestion(e.answer)) void clearWaiting($)
         isPaneTurn = false
         const ended: Phase = e.reason === 'answer' ? 'done' : e.reason
@@ -1183,6 +1312,7 @@ export const register: Register = on => {
     const ready = await read($, staged)
     const allTicks = await read($, ticked)
     const running = (await read($, agents)).length
+    const sending = await read($, waiting)
     const table = $.ui.resolve(e)
     const { Box, Button, Text } = table
     const isTerminal = e.surface === 'terminal'
@@ -1197,6 +1327,7 @@ export const register: Register = on => {
       tookMs: await read($, took),
     })
     const statusLine = <Text color={status.color}>{`${status.icon} ${status.label}`}</Text>
+    const onItsWay = `⏳ ${plural(sending.length, 'answer')} on the way to Claude`
 
     // A minimized pane on the desktop app: what reads at a glance, as clicks may not reach it.
     if (e.props.placement === 'widget') {
@@ -1207,15 +1338,26 @@ export const register: Register = on => {
           </Text>
           {open[0] !== undefined && <Text>{open[0].title}</Text>}
           {open.length > 1 && <Text color={gray(GRAY_DIM)}>{`+ ${open.length - 1} more`}</Text>}
+          {sending.length > 0 && <Text color={WORK_BLUE}>{onItsWay}</Text>}
           {statusLine}
         </Box>
       )
     }
 
+    const sendingLines = sending.length > 0 && (
+      <Box flexDirection="column">
+        <Text color={WORK_BLUE}>{`${onItsWay}${current === 'working' ? ', read with its next step' : ''}:`}</Text>
+        {sending.map(answer => (
+          <Text color={gray(GRAY_FULL)}>{waitingLine(answer)}</Text>
+        ))}
+      </Box>
+    )
+
     if (open.length === 0) {
       return (
         <Box flexDirection="column">
           <Text color={gray(GRAY_QUIET)}>No open decisions.</Text>
+          {sendingLines}
           {statusLine}
         </Box>
       )
@@ -1232,8 +1374,9 @@ export const register: Register = on => {
           <Button key="hide" dimColor label="Hide" onPress={() => hidePane($)} />
         </Box>
         {current === 'working' && open.some(decision => decision.source === 'tool') && (
-          <Text color={DECISION_AMBER}>{'⏳ Claude is working: a pick or note on a recorded decision is sent when the turn ends, and the decision may still change until then.'}</Text>
+          <Text color={DECISION_AMBER}>{'⏳ Claude is working: a pick or note on a recorded decision reaches it with its next step, and the decision may still change until then.'}</Text>
         )}
+        {sendingLines}
         {isTerminal && (
           <Box gap={1}>
             {open.length > 1 && <Button key="prev" plain hotkey="k" label="↑ previous" onPress={() => moveSelection($, -1)} />}
@@ -1386,6 +1529,7 @@ export const register: Register = on => {
 
     const open = Object.values(await read($, decisions))
     const count = open.length
+    const sending = (await read($, waiting)).length
     const current = await read($, phase)
     const isShown = await read($, showOutput)
     const flashing = await read($, pulse)
@@ -1402,8 +1546,8 @@ export const register: Register = on => {
     })
     const { Box, Button, Text } = $.ui.resolve(e)
 
-    const badge = count > 0 ? mix(BADGE_SETTLED, BADGE_FLASH, flashing) : gray(GRAY_QUIET)
-    const label = `◆ ${plural(count, 'open decision')}`
+    const badge = count + sending > 0 ? mix(BADGE_SETTLED, BADGE_FLASH, flashing) : gray(GRAY_QUIET)
+    const label = `◆ ${plural(count, 'open decision')}${sending > 0 ? ` · ⏳ ${plural(sending, 'answer')} on the way` : ''}`
 
     return (
       <Box gap={1}>

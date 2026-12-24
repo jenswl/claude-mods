@@ -30,6 +30,18 @@ export type Decision = {
 /** Open decisions by id, in the order they were opened. */
 export type OpenDecisions = Record<string, Decision>
 
+/** A pick or note the person gave on a recorded decision, kept until the prompt carrying it is in the conversation. */
+export type Answer = {
+  /** The decision as it stood at the press: a pick that is refused opens it again. */
+  decision: Decision
+  /** The label of the picked option; absent on a note sent alone. */
+  pick?: string
+  /** The note sent with the pick, or alone; '' for none. */
+  note: string
+  /** When it was given, in ms since the epoch. */
+  at: number
+}
+
 /** Where the main conversation stands: before its first turn, in a turn, or how its last turn ended. */
 export type Phase = 'ready' | 'working' | 'done' | 'aborted' | 'error' | 'refusal'
 
@@ -51,9 +63,11 @@ declare module 'claude-code' {
       noting: string
       /** Notes entered but not sent yet, by decision id: a pick takes its note along. */
       staged: Record<string, string>
+      /** Picks and notes on their way to Claude, oldest first; one given while it works waits for its next step. */
+      waiting: Answer[]
       /** The options ticked so far on a multi-select dialog question, by decision id. */
       ticked: Record<string, string[]>
-      /** The main conversation's phase; 'working' while its model turn runs, so a pick or note waits for its end. */
+      /** The main conversation's phase; 'working' while its model turn runs, so a pick or note waits for its next step. */
       phase: Phase
       /** When the running main turn started, in ms since the epoch. */
       since: number
