@@ -12,6 +12,12 @@
       "source": "./open-decisions",
       "description": "Tracks the decisions Claude leaves to you in a pane beside the chat, with context, options and a recommendation, answered with one click; plus a status band above the prompt and highlighted user messages.",
       "license": "MIT"
+    },
+    {
+      "name": "sitzungen",
+      "source": "./sitzungen",
+      "description": "Seitenbereich „Sitzungen“: zeigt die Statusdateien .analysis/sitzungen/*.md aller Sitzungen eines Projekts laufend als Karten, mit Ampel, Fortschritt, nächstem Schritt und Sprung in die Sitzung.",
+      "license": "MIT"
     }
   ]
 }

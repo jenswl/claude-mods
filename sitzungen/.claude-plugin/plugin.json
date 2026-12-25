@@ -1,0 +1,25 @@
+{
+  "name": "sitzungen",
+  "version": "0.3.0",
+  "description": "Seitenbereich „Sitzungen“: zeigt die Statusdateien .analysis/sitzungen/*.md aller Sitzungen eines Projekts laufend als Karten",
+  "author": {
+    "name": "Jens Sonnenberg"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/jenswl/claude-mods",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "projekt": {
+      "type": "string",
+      "title": "Projektpfad",
+      "description": "Leer: das Projekt der geöffneten Sitzung. Sonst immer dieses Projekt; gelesen wird <Projektpfad>/.analysis/sitzungen/*.md",
+      "default": ""
+    },
+    "intervall": {
+      "type": "number",
+      "title": "Aktualisierung (Sekunden)",
+      "description": "Wie oft die Statusdateien neu gelesen werden (10 bis 600)",
+      "default": 30
+    }
+  }
+}
