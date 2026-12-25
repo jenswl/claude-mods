@@ -17,6 +17,8 @@ export type Card = {
   title: string
   context?: string
   options: { label: string; note?: string }[]
+  /** The quick notes one of which may go along with the pick. */
+  notes?: readonly string[]
   /** Index of the recommended option, -1 for none. */
   best: number
   /** Takes several options: shown on the phone, answered in the session. */
@@ -25,7 +27,7 @@ export type Card = {
 }
 
 /** A mailbox file as read: a card, or what an answer leaves of it. */
-export type Mail = { file: string; key: string; sid: string; rev: string; at: number; modified: number; body: string; pick?: string }
+export type Mail = { file: string; key: string; sid: string; rev: string; at: number; modified: number; body: string; pick?: string; note?: string }
 
 type Content = { type?: string; text?: string }
 type ToolResult = { content: readonly unknown[]; isError: boolean; structuredContent?: unknown }
@@ -60,7 +62,9 @@ export const mailsOf = (result: Record<string, unknown>): Mail[] => {
     const card = parse(body)
     const file = asText(one.id)
     if (file === '' || !isRecord(card) || card.v !== 1 || asText(card.key) === '') return []
-    const pick = isRecord(card.answer) ? asText(card.answer.pick) : ''
+    const answer = isRecord(card.answer) ? card.answer : {}
+    const pick = asText(answer.pick)
+    const note = asText(answer.note)
     const modified = Date.parse(asText(one.modifiedTime))
 
     return [
@@ -73,10 +77,15 @@ export const mailsOf = (result: Record<string, unknown>): Mail[] => {
         modified: Number.isNaN(modified) ? 0 : modified,
         body,
         ...(pick === '' ? {} : { pick }),
+        ...(note === '' ? {} : { note }),
       },
     ]
   })
 }
+
+/** The quick notes as the plugin's options hold them: `one; two; three`. */
+export const notesOf = (text: string) =>
+  [...new Set(text.split(';').map(one => one.trim().slice(0, 32).trim()).filter(one => one !== ''))].slice(0, 4)
 
 /** A recorded decision by its token, a dialog question by its id. */
 export const mailKey = (decision: Pick<Decision, 'id' | 'key'>) => decision.key ?? decision.id
@@ -89,7 +98,11 @@ const revOf = (decision: Decision) => {
   return hash.toString(36)
 }
 
-export const cardOf = (decision: Decision, best: number, from: { sid: string; project: string; at: number }): Card => ({
+export const cardOf = (
+  decision: Decision,
+  best: number,
+  from: { sid: string; project: string; at: number; notes: readonly string[] },
+): Card => ({
   v: 1,
   key: mailKey(decision),
   sid: from.sid,
@@ -98,6 +111,7 @@ export const cardOf = (decision: Decision, best: number, from: { sid: string; pr
   title: decision.title.slice(0, 200),
   ...(decision.context === undefined ? {} : { context: decision.context }),
   options: decision.options.slice(0, 8),
+  ...(from.notes.length === 0 ? {} : { notes: from.notes }),
   best,
   ...(decision.multiSelect === true ? { multi: true as const } : {}),
   at: from.at,

@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Answer, Decision, DecisionOption, OpenDecisions, Phase } from '../types'
-import { MAILBOX, cardOf, mailKey, mailsOf, resultOf } from './mailbox'
+import { MAILBOX, cardOf, mailKey, mailsOf, notesOf, resultOf } from './mailbox'
 import type { Mail } from './mailbox'
 
 type Rgb = readonly [number, number, number]
@@ -669,16 +669,18 @@ const toggleTick = async ($: EngineInterface, decision: Decision, label: string)
 // Picking an option answers the decision, with the ready note as its note:
 // a recorded one goes into the session as the person's choice, a dialog question to its
 // call. Either leaves the pane at once. On a multi-select question a pick ticks.
-const choose = async ($: EngineInterface, decision: Decision, option: DecisionOption, isFromPhone = false) => {
+// One from the phone may bring a quick note, which follows the ready one.
+const choose = async ($: EngineInterface, decision: Decision, option: DecisionOption, phone?: { note: string }) => {
   if (decision.source === 'ask' && decision.multiSelect) return toggleTick($, decision, option.label)
-  const note = await takeStaged($, decision.id)
+  const ready = await takeStaged($, decision.id)
+  const note = [ready, phone?.note ?? ''].filter(one => one !== '').join('\n')
   if (decision.source === 'ask') return answerAsk($, decision, withNote(option.label, note))
 
   // The card stays for a moment after the press: a double click is one answer.
   if (decision.key !== undefined && picked.has(decision.key)) return
   picked.add(decision.key ?? '')
   const pick = bareLabel(option.label)
-  const isWaiting = await deliver($, { decision, pick, note, at: Date.now() }, isFromPhone)
+  const isWaiting = await deliver($, { decision, pick, note, at: Date.now() }, phone !== undefined)
   const what = note === '' ? pick : `${pick} + note`
   toast($, isWaiting ? `Queued: ${what}. Claude gets it with its next step.` : `Sent: ${what}`)
 }
@@ -696,6 +698,7 @@ const MAIL_MS = 20_000
 const MAIL_SETTLE_MS = 2 * 60_000
 const MAIL_KEEP_MS = 14 * 24 * 60 * 60 * 1000
 let mailServer = ''
+let mailNotes: readonly string[] = []
 let mailer: { cancel: () => void } | undefined
 let isMailing = false
 let isMailSwept = false
@@ -724,7 +727,8 @@ const postMail = async ($: EngineInterface, decision: Decision, body: string, pr
 }
 
 // Brings the mailbox in line with the open decisions, and takes the answers the phone left there.
-// An answer counts only as one of the options shown, on the question as it stands now.
+// An answer counts only as one of the options shown, on the question as it stands now, and its note
+// only as one of the quick notes: no other text from Drive gets into the session.
 const syncMail = async ($: EngineInterface) => {
   if (mailServer === '' || isMailing) return
   const open = Object.values(await read($, decisions)).filter(one => one.source === 'tool' || asking.has(one.call ?? ''))
@@ -745,7 +749,7 @@ const syncMail = async ($: EngineInterface) => {
       const mail = mails.find(one => one.key === key)
       const own = posted.get(key)
       if (mail === undefined && own !== undefined && now - own.at < MAIL_SETTLE_MS) continue
-      const card = cardOf(decision, recommendedIndex(decision), { sid, project, at: mail?.at || own?.at || now })
+      const card = cardOf(decision, recommendedIndex(decision), { sid, project, at: mail?.at || own?.at || now, notes: mailNotes })
       const body = JSON.stringify(card)
       if (mail === undefined) {
         await postMail($, decision, body, project, now)
@@ -759,7 +763,8 @@ const syncMail = async ($: EngineInterface) => {
         continue
       }
       const option = decision.options.find(one => one.label === mail.pick)
-      if (option === undefined || mail.rev !== card.rev || decision.multiSelect === true) {
+      const isNoteKnown = mail.note === undefined || mailNotes.includes(mail.note)
+      if (option === undefined || !isNoteKnown || mail.rev !== card.rev || decision.multiSelect === true) {
         await drive($, 'update_file', { fileId: mail.file, description: body })
         toast($, `The answer from the phone no longer fits "${decision.title}": please decide again.`)
         continue
@@ -768,7 +773,7 @@ const syncMail = async ($: EngineInterface) => {
       // Out of the mailbox first: whatever happens next, it is not taken twice.
       await trashMail($, mail)
       taken.add(mail.file)
-      if ((await read($, decisions))[decision.id] !== undefined) await choose($, decision, option, true)
+      if ((await read($, decisions))[decision.id] !== undefined) await choose($, decision, option, { note: mail.note ?? '' })
     }
     const keys = new Set(Object.values(await read($, decisions)).map(mailKey))
     for (const mail of mails) {
@@ -908,6 +913,7 @@ const trackBackground = async ($: EngineInterface, call: { tool_use_id?: string;
 
 export const register: Register = (on, options) => {
   mailServer = options.phoneWidget === true ? String(options.driveServer ?? '').trim() : ''
+  mailNotes = notesOf(String(options.phoneNotes ?? ''))
 
   on('session.start', async ($, e, next) => {
     try {

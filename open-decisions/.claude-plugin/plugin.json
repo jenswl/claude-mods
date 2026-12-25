@@ -1,6 +1,6 @@
 {
   "name": "open-decisions",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Tracks the decisions Claude leaves to you in a pane beside the chat, with context, options and a recommendation, answered with one click; plus a status band above the prompt and highlighted user messages.",
   "author": {
     "name": "Jens Sonnenberg"
@@ -14,6 +14,12 @@
       "title": "Phone widget",
       "description": "Put open decisions into your own Google Drive, so that the Home Screen widget can show and answer them. Their titles, contexts and options then leave this machine.",
       "default": false
+    },
+    "phoneNotes": {
+      "type": "string",
+      "title": "Quick notes",
+      "description": "Notes the phone widget offers to send along with a pick, separated by semicolons: up to 4, of 32 characters each. Empty for none.",
+      "default": "Start small; Show me before it goes live; Tell me why"
     },
     "driveServer": {
       "type": "string",

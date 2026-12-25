@@ -38,7 +38,8 @@ Off by default. Turned on, every open decision is also a small file in your own 
 - **What leaves the machine:** title, context, options with notes, and the name of the project folder. Leave it off where decisions must not go to your Drive.
 - The mod looks every 20 seconds, and only while decisions are open. A pick is taken only if it names an option of the question as it stands now.
 - The session has to be running. An answer given while it is closed waits in Drive and is taken when you resume it; one given after you stopped a turn waits until you type something.
-- Notes and questions that take several options stay in the pane.
+- **Quick notes:** set up to 4 short notes under **Quick notes** (`one; two; three`); the widget offers them, and the one you tap goes along with your pick. Only these notes are taken from Drive, no other text.
+- Notes of your own words and questions that take several options stay in the pane.
 - Answered and closed decisions go to Drive's trash. Files left behind by lost sessions follow after 14 days.
 
 ## Claude Desktop
