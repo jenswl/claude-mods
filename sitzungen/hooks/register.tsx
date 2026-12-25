@@ -1,29 +1,29 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Karte, Stand } from '../types'
-import { alter, alleTeilziele, balken, baum, fehlerKarte, istFertig, kurzStand, ordne, parseStatus } from './parse'
-import type { Knoten } from './parse'
+import type { Karte, Puls, Stand } from '../types'
+import { appSitzungen, lesePuls, loescheZiel, meldePuls, merkePlan, merkeZiel, schliessePlan, selbst } from './live'
+import { GRUPPEN, angaben, dauer, uebersicht } from './modell'
+import type { Angabe, Eintrag, Gruppe, Uebersicht, Zeile } from './modell'
+import { balken, fehlerKarte, kurzStand, parseStatus } from './parse'
 
 const PANE = 'sitzungen'
 const TITEL = 'Sitzungen'
-const LEER: Stand = { ordner: '', geladen: 0, fehler: null, karten: [] }
+const LEER: Stand = { ordner: '', geladen: 0, fehler: null, karten: [], app: null, puls: [] }
 /** Hier liegen die Statusdateien, vom Projektordner aus. */
 const UNTER = '/.analysis/sitzungen'
 
 // Tag ändern, wenn sich die Form von Stand oder Karte ändert: ein früher
 // gespeicherter Wert überlebt das Neuladen und wird dann verworfen.
-const stand = atom({ plugin: 'sitzungen', key: 'stand' } as const, LEER, { shape: 'stand-2' })
+const stand = atom({ plugin: 'sitzungen', key: 'stand' } as const, LEER, { shape: 'stand-3' })
+const auf = atom({ plugin: 'sitzungen', key: 'auf' } as const, {} as Record<string, boolean>)
 
 const FARBE = { rot: 'error', gelb: 'warning', gruen: 'success' } as const
-const WORT = { rot: 'rot', gelb: 'gelb', gruen: 'grün' } as const
+const GRUPPENFARBE: Partial<Record<Gruppe, string>> = { problem: 'error', wartet: 'warning', laeuft: 'success' }
 const GRAU = 'inactive'
-const MAX_PUNKTE = 3
-
-function farbe(k: Karte): string {
-  if (k.istAlt || k.ampel === null) return GRAU
-  return FARBE[k.ampel]
-}
+const MAX_PUNKTE = 5
+/** Auch ohne neue Angaben neu zeichnen, damit „aktiv vor 3 min“ weiterläuft. */
+const ZEICHNE_MS = 60_000
 
 /**
  * Ordner des Projekts: der fest eingestellte, sonst das Repo der Sitzung (bei einem Worktree
@@ -67,8 +67,8 @@ async function sammle($: EngineInterface, projekt: string): Promise<Fund[]> {
   return [...neueste.values()]
 }
 
-/** Liest alle Statusdateien des Projekts neu; Fehler landen im Stand, nie als Absturz. */
-async function lies($: EngineInterface, fest: string): Promise<void> {
+/** Liest Statusdateien, Sitzungsliste und Selbstmeldungen neu; Fehler landen im Stand, nie als Absturz. */
+async function lies($: EngineInterface, fest: string, hoechstensMs: number): Promise<Stand> {
   const jetzt = Date.now()
   let ordner = ''
   let karten: Karte[] = []
@@ -79,17 +79,23 @@ async function lies($: EngineInterface, fest: string): Promise<void> {
     karten = await Promise.all(
       (await sammle($, projekt)).map(async d => {
         try {
-          const text = await $.fs.read(d.pfad)
-          return parseStatus(d.name, text, d.mtimeMs, jetzt)
+          return parseStatus(d.name, await $.fs.read(d.pfad), d.mtimeMs)
         } catch (err) {
-          return fehlerKarte(d.name, d.mtimeMs, jetzt, `nicht lesbar: ${String(err)}`)
+          return fehlerKarte(d.name, d.mtimeMs, `nicht lesbar: ${String(err)}`)
         }
       }),
     )
   } catch (err) {
     fehler = `Ordner nicht lesbar: ${String(err)}`
   }
-  await update($, stand, () => ({ ordner, geladen: jetzt, fehler, karten }))
+  const gebraucht = karten.flatMap(k => [k.sitzung, k.eltern])
+  const app = await appSitzungen($, gebraucht, hoechstensMs).catch(() => null)
+  const puls = await lesePuls($).catch(() => [])
+  const neu: Stand = { ordner, geladen: jetzt, fehler, karten, app, puls }
+  const inhalt = (s: Stand) => JSON.stringify({ ...s, geladen: 0, puls: s.puls.map(p => ({ ...p, t: 0 })) })
+  const alt = await read($, stand)
+  if (jetzt - alt.geladen >= ZEICHNE_MS || inhalt(alt) !== inhalt(neu)) await update($, stand, () => neu)
+  return neu
 }
 
 /**
@@ -110,32 +116,100 @@ async function springe($: EngineInterface, sitzung: string): Promise<void> {
   }
 }
 
+let zustand: Puls['zustand'] = 'idle'
+let laeuft: Promise<unknown> | null = null
+
+/** Ein Durchgang; läuft schon einer, wird auf ihn gewartet statt doppelt zu lesen. */
+function takt($: EngineInterface, fest: string, hoechstensMs: number): Promise<unknown> {
+  laeuft ??= lies($, fest, hoechstensMs)
+    .catch(() => undefined)
+    .finally(() => {
+      laeuft = null
+    })
+  return laeuft
+}
+
+function melde($: EngineInterface): Promise<void> {
+  return meldePuls($, zustand).catch(() => undefined)
+}
+
 export const register: Register = (on, options) => {
   const fest = String(options.projekt ?? '').trim()
   const sekunden = Math.min(600, Math.max(10, Number(options.intervall) || 30))
+  const hoechstens = sekunden * 1000 - 5000
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'sitzungen',
-      description: 'Seitenbereich „Sitzungen“ öffnen: Stand aller Sitzungen aus .analysis/sitzungen',
+      description: 'Seitenbereich „Sitzungen“ öffnen: was läuft, was wartet, was fertig ist',
     })
     await $.tool.register({
       name: 'stand',
       description:
-        'Stand aller Sitzungen aus den Statusdateien .analysis/sitzungen/*.md als Textliste, ' +
-        'in der Reihenfolge des Seitenbereichs „Sitzungen“ (rot, gelb mit wartet auf Jens, gelb, grün).',
+        'Stand aller Sitzungen dieses Projekts als Textliste, in der Reihenfolge des Seitenbereichs „Sitzungen“ ' +
+        '(Problem, wartet auf Jens, läuft, offen, fertig): Statusdateien .analysis/sitzungen/*.md, abgeglichen mit ' +
+        'der Sitzungsliste der App. Archivierte Sitzungen erscheinen nicht.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       isReadOnly: true,
     })
-    void lies($, fest).catch(() => undefined)
-    $.clock.every(sekunden * 1000, () => lies($, fest).catch(() => undefined))
-    void $.ui.open({ id: PANE, title: TITEL })
+    $.clock.every(sekunden * 1000, async () => {
+      if (zustand !== 'idle') await melde($)
+      await takt($, fest, hoechstens)
+    })
+    void (async () => {
+      await takt($, fest, hoechstens)
+      // Von selbst öffnet sich der Bereich nur, wo es etwas zu zeigen gibt, und nicht in Untersitzungen.
+      const s = await read($, stand)
+      const ich = await selbst($)
+      if (s.karten.length > 0 && !ich?.eltern) await $.ui.open({ id: PANE, title: TITEL })
+    })().catch(() => undefined)
 
     return next(e)
   })
 
+  on('session.state', async ($, e, next) => {
+    zustand = e.status
+    void (async () => {
+      await melde($)
+      await takt($, fest, 0)
+    })().catch(() => undefined)
+    return next(e)
+  })
+
+  // Ein Ziel bleibt über Pausen stehen (die Sitzung ruht auch, während sie auf einen Hintergrundlauf
+  // wartet). Schreibt ein Mensch in die ruhende Sitzung etwas Neues, ist es erledigt.
+  on('prompt.submit', async ($, e, next) => {
+    const vonMensch = e.origin.kind === 'composer' || e.origin.kind === 'bridge' || e.origin.kind === 'sdk'
+    const goal = /^\/goal\s+(.+)/s.exec(e.text)
+    if (goal) await merkeZiel($, goal[1]!).catch(() => undefined)
+    else if (vonMensch && zustand === 'idle' && !e.text.startsWith('/')) await loescheZiel($).catch(() => undefined)
+    return next(e)
+  })
+
+  on('command.run', { command: 'goal' }, async ($, e, next) => {
+    await merkeZiel($, e.args).catch(() => undefined)
+    return next(e)
+  })
+
+  on('tool.call', { tool: 'mcp__ccd_turn__update_plan' }, async ($, e, next) => {
+    const antwort = await next(e)
+    if (e.agentId === undefined && antwort.deny === undefined && antwort.isError !== true) {
+      await merkePlan($, e as Record<string, unknown>).catch(() => undefined)
+      void melde($)
+    }
+    return antwort
+  })
+
+  on('tool.call', { tool: 'mcp__ccd_turn__wrap_up' }, async ($, e, next) => {
+    const antwort = await next(e)
+    if (e.agentId === undefined && antwort.deny === undefined) {
+      await schliessePlan($).catch(() => undefined)
+    }
+    return antwort
+  })
+
   on('command.run', { command: 'sitzungen' }, async $ => {
-    await lies($, fest).catch(() => undefined)
+    await takt($, fest, 0)
     const { isPlaced } = await $.ui.open({ id: PANE, title: TITEL })
     const s = await read($, stand)
 
@@ -147,7 +221,7 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.run', { tool: 'mcp__sitzungen__stand' }, async $ => {
-    await lies($, fest).catch(() => undefined)
+    await takt($, fest, 0)
     const s = await read($, stand)
     const text = [`${s.karten.length} Statusdateien zu ${projektVon(s)}`, ...textListe(s)].join('\n')
 
@@ -156,7 +230,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const s = await read($, stand)
-    const neuLaden = () => void lies($, fest).catch(() => undefined)
+    const neuLaden = () => void takt($, fest, 0)
 
     if (e.surface === 'terminal') {
       const { Box, Text, Button } = $.ui.resolve(e)
@@ -172,165 +246,186 @@ export const register: Register = (on, options) => {
 
     const { Box, Text, Button } = $.ui.resolve(e)
     const jetzt = Date.now()
-
-    /** Ein Abschnitt als Stichpunkte: Überschrift in ihrer Farbe, Punkte je eine Zeile. */
-    const punkte = (titel: string, liste: string[], k: Karte, color?: string) => {
-      if (liste.length === 0) return null
-      const gezeigt = liste.slice(0, MAX_PUNKTE)
-      const rest = liste.length - gezeigt.length
-      return (
-        <Box flexDirection="column">
-          <Text weight="semibold" color={k.istAlt ? GRAU : color} dimColor={k.istAlt}>
-            {titel}
-          </Text>
-          {gezeigt.map(p => (
-            <Text dimColor={k.istAlt} maxLines={3}>
-              <Text color={k.istAlt ? GRAU : color}>•</Text> {p}
-            </Text>
-          ))}
-          {rest > 0 && <Text dimColor>  … {rest} weitere</Text>}
-        </Box>
-      )
-    }
-
-    /** Kopf der Karte: Ampelpunkt und Titel; mit Sitzungs-ID ein Knopf, der die Sitzung daneben öffnet. */
-    const titelZeile = (k: Karte) => {
-      const inhalt = [
-        <Text color={farbe(k)}>●</Text>,
-        ' ',
-        <Text weight="semibold" dimColor={k.istAlt}>
-          {k.titel}
-        </Text>,
-      ]
-      if (!k.sitzung.startsWith('local_')) return <Text>{inhalt}</Text>
-      return (
-        <Button
-          key={`springe-${k.datei}`}
-          plain
-          onPress={() => void springe($, k.sitzung)}
-        >
-          {inhalt}
-          {' '}
-          <Text dimColor>↗</Text>
-        </Button>
-      )
-    }
-
-    /** Eine Zeile: Balken x/y · Stand · fertig · Alter, wenn über 24 h. */
-    const standZeile = (k: Karte) => {
-      const teile: RenderChildren[] = []
-      if (k.x !== null && k.y !== null) {
-        const b = balken(k.x, k.y)
-        teile.push(
-          <Text color={farbe(k)}>{b.voll}</Text>,
-          <Text dimColor>{b.leer}</Text>,
-          ` ${k.x}/${k.y} · `,
-        )
-      }
-      teile.push(<Text dimColor>{kurzStand(k.stand, jetzt)}</Text>)
-      if (istFertig(k)) teile.push(<Text color={k.istAlt ? GRAU : 'success'}> · ✓ fertig</Text>)
-      else if (alleTeilziele(k)) teile.push(<Text dimColor> · Teilziele erledigt, Abschluss offen</Text>)
-      if (k.istAlt) teile.push(<Text dimColor> · unverändert seit {alter(jetzt, k.mtimeMs).replace('vor ', '')}</Text>)
-      return <Text>{teile}</Text>
-    }
-
-    const karteEl = (n: Knoten, tiefe: number): RenderChildren => {
-      const k = n.karte
-      const wartetJens = /\bjens\b/i.test(k.wartetAuf) && !k.istAlt
-      return (
-        <Box
-          key={`karte-${k.datei}`}
-          flexDirection="column"
-          borderStyle="round"
-          borderColor={farbe(k)}
-          borderDimColor={tiefe > 0}
-          paddingX={1}
-        >
-          {titelZeile(k)}
-          {k.fehler !== null ? (
-            <Text color="error">
-              {k.datei}: {k.fehler}
-            </Text>
-          ) : (
-            <Box flexDirection="column">
-              {standZeile(k)}
-              {k.wartetAuf !== '' && (
-                <Text color={wartetJens ? 'warning' : undefined} dimColor={!wartetJens}>
-                  ⏳ {k.wartetAuf}
-                </Text>
-              )}
-              {k.naechster !== '' && <Text>→ {k.naechster}</Text>}
-              {(k.legende ?? []).map(l => (
-                <Text dimColor maxLines={2}>
-                  {'   '}
-                  <Text weight="semibold">{l.kuerzel}</Text> = {l.text}
-                </Text>
-              ))}
-              {punkte('Erfüllt', k.erfuellt, k, 'success')}
-              {punkte('Offen', k.offen, k, 'warning')}
-              {punkte('Probleme', k.probleme, k, 'error')}
-              {k.hinweise.length > 0 && (
-                <Text color="warning">
-                  Hinweis zu {k.datei}: {k.hinweise.join('; ')}
-                </Text>
-              )}
-            </Box>
-          )}
-          {n.kinder.length > 0 && (
-            <Box flexDirection="column" marginTop={1} gap={1}>
-              <Text dimColor>
-                ┗ {n.kinder.length} {n.kinder.length === 1 ? 'Untersitzung' : 'Untersitzungen'}
-              </Text>
-              {n.kinder.map(kind => karteEl(kind, tiefe + 1))}
-            </Box>
-          )}
-        </Box>
-      )
-    }
+    const offen = await read($, auf)
+    const u = uebersicht(s, projektVon(s), jetzt)
+    const schalte = (key: string) => () => void update($, auf, a => ({ ...a, [key]: !a[key] }))
 
     if (e.props.placement === 'widget') {
-      const zahl = (a: Karte['ampel']) => s.karten.filter(k => k.ampel === a && !k.istAlt).length
-      const wartet = s.karten.filter(k => /\bjens\b/i.test(k.wartetAuf) && k.ampel !== 'gruen').length
       return (
         <Box flexDirection="column">
-          <Text>
-            <Text color="error">● {zahl('rot')}</Text> <Text color="warning">● {zahl('gelb')}</Text>{' '}
-            <Text color="success">● {zahl('gruen')}</Text>
+          {u.gruppen.problem.length > 0 && <Text color="error">{u.gruppen.problem.length} mit Problem</Text>}
+          <Text color={u.warten > 0 ? 'warning' : undefined} dimColor={u.warten === 0}>
+            {u.warten} {u.warten === 1 ? 'wartet' : 'warten'} auf dich
           </Text>
-          {wartet > 0 && <Text color="warning">{wartet} warten auf Jens</Text>}
+          <Text dimColor>
+            {u.arbeiten} {u.arbeiten === 1 ? 'arbeitet' : 'arbeiten'}
+          </Text>
         </Box>
       )
     }
 
-    const kopf = (
-      <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+    /** Titelzeile: Zustandspunkt und Titel (Knopf, der die Sitzung daneben öffnet), rechts x/y. */
+    const titelZeile = (n: Eintrag) => {
+      const inhalt = [
+        <Text color={punktFarbe(n)}>{n.gruppe === 'laeuft' ? '◐' : '●'}</Text>,
+        ' ',
+        <Text weight="semibold">{n.titel}</Text>,
+      ]
+      const k = n.karte
+      return (
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          {n.sitzung === '' ? (
+            <Text>{inhalt}</Text>
+          ) : (
+            <Button key={`springe-${n.schluessel}`} plain onPress={() => void springe($, n.sitzung)}>
+              {inhalt} <Text dimColor>↗</Text>
+            </Button>
+          )}
+          {k !== null && k.x !== null && <Text dimColor>{`${k.x}/${k.y}`}</Text>}
+        </Box>
+      )
+    }
+
+    const ZEILEN = { wichtig: 3, normal: 2, leise: 2 } as const
+    const angabe = (a: Angabe) => (
+      <Text color={a.art === 'wichtig' ? 'warning' : undefined} dimColor={a.art === 'leise'} maxLines={ZEILEN[a.art]}>
+        {a.text}
+      </Text>
+    )
+
+    const punkte = (titel: string, liste: string[], color: string) =>
+      liste.length > 0 && (
+        <Box flexDirection="column">
+          <Text weight="semibold" color={color}>
+            {titel}
+          </Text>
+          {liste.slice(0, MAX_PUNKTE).map(p => (
+            <Text maxLines={3}>
+              <Text color={color}>•</Text> {p}
+            </Text>
+          ))}
+          {liste.length > MAX_PUNKTE && <Text dimColor> … {liste.length - MAX_PUNKTE} weitere</Text>}
+        </Box>
+      )
+
+    const details = (k: Karte) => (
+      <Box flexDirection="column">
         <Text dimColor>
-          {s.geladen === 0
-            ? 'wird gelesen …'
-            : `${projektVon(s).split('/').pop()} · ${s.karten.length} Sitzungen · gelesen ${alter(Date.now(), s.geladen)}`}
+          {k.x !== null && k.y !== null ? `${balken(k.x, k.y).voll}${balken(k.x, k.y).leer} ${k.x}/${k.y} · ` : ''}
+          Stand {kurzStand(k.stand, jetzt)}
         </Text>
-        <Button key="neu" label="Neu laden" onPress={neuLaden} />
+        {k.wartetAuf !== '' && <Text>wartet auf: {k.wartetAuf}</Text>}
+        {k.naechster !== '' && <Text>→ {k.naechster}</Text>}
+        {punkte('Erfüllt', k.erfuellt, 'success')}
+        {punkte('Offen', k.offen, 'warning')}
+        {punkte('Probleme', k.probleme, 'error')}
       </Box>
     )
 
-    if (s.fehler !== null || (s.geladen > 0 && s.karten.length === 0)) {
+    const oben = hervorgehoben(u)
+    const eintragEl = (n: Eintrag, unter: string | null): RenderChildren => {
+      const key = `mehr-${n.schluessel}`
+      const k = n.karte
+      const hatDetails = k !== null && k.fehler === null
+      const sichtbar = n.kinder.filter(c => !istStill(c))
+      const still = n.kinder.length - sichtbar.length
       return (
-        <Box flexDirection="column" gap={1}>
-          {kopf}
-          <Text dimColor>
-            {s.fehler ?? 'Noch keine Statusdateien.'} Erwartet: {s.ordner}/&lt;name&gt;.md
-          </Text>
+        <Box key={`eintrag-${n.gruppe}-${n.schluessel}`} flexDirection="column">
+          {titelZeile(n)}
+          <Box flexDirection="column" paddingLeft={2}>
+            {unter !== null && <Text dimColor>unter: {unter}</Text>}
+            {angaben(n, jetzt, ms => dauer(jetzt, ms)).map(angabe)}
+            {(k?.legende ?? []).slice(0, offen[key] ? 4 : 2).map(l => (
+              <Text dimColor maxLines={2}>
+                <Text weight="semibold">{l.kuerzel}</Text> = {l.text}
+              </Text>
+            ))}
+            {hatDetails && (
+              <Button key={key} plain onPress={schalte(key)}>
+                <Text dimColor>{offen[key] ? '▾ weniger' : '▸ Details'}</Text>
+              </Button>
+            )}
+            {hatDetails && offen[key] && details(k)}
+            {sichtbar.length > 0 && (
+              <Box flexDirection="column" gap={1} marginTop={1}>
+                {sichtbar.map(c =>
+                  oben.has(c.schluessel) ? (
+                    <Text>
+                      <Text color={punktFarbe(c)}>●</Text> {c.titel} <Text dimColor>· steht oben</Text>
+                    </Text>
+                  ) : (
+                    eintragEl(c, null)
+                  ),
+                )}
+              </Box>
+            )}
+            {still > 0 && (
+              <Text dimColor>
+                {still} {still === 1 ? 'Untersitzung' : 'Untersitzungen'} fertig oder ohne Neues
+              </Text>
+            )}
+          </Box>
         </Box>
       )
     }
 
+    const gruppeEl = (id: Gruppe, titel: string, istZu: boolean, zeilen: Zeile[]) => {
+      if (zeilen.length === 0) return null
+      const key = `gruppe-${id}`
+      const zeigt = istZu ? offen[key] === true : true
+      return (
+        <Box key={key} flexDirection="column" gap={zeigt && !istZu ? 1 : 0}>
+          {istZu ? (
+            <Button key={`schalte-${id}`} plain onPress={schalte(key)}>
+              <Text dimColor>
+                {zeigt ? '▾' : '▸'} {titel} ({zeilen.length})
+              </Text>
+            </Button>
+          ) : (
+            <Text weight="semibold" color={GRUPPENFARBE[id]}>
+              {titel}
+            </Text>
+          )}
+          {zeigt && zeilen.map(z => (istZu ? titelZeile(z.eintrag) : eintragEl(z.eintrag, z.unter)))}
+        </Box>
+      )
+    }
+
+    const istLeer = GRUPPEN.every(g => u.gruppen[g.id].length === 0)
     return (
       <Box flexDirection="column" gap={1}>
-        {kopf}
-        {baum(s.karten).map(n => karteEl(n, 0))}
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+          <Text dimColor>{s.geladen === 0 ? 'wird gelesen …' : `${projektVon(s).split('/').pop()} · ${zaehler(u)}`}</Text>
+          <Button key="neu" label="Neu laden" onPress={neuLaden} />
+        </Box>
+        {s.geladen > 0 && s.app === null && (
+          <Text dimColor>Die App gibt keine Auskunft über Sitzungen. Gezeigt wird nur, was in den Statusdateien steht.</Text>
+        )}
+        {s.fehler !== null && <Text color="error">{s.fehler}</Text>}
+        {s.geladen > 0 && s.fehler === null && istLeer && (
+          <Text dimColor>Noch keine Sitzungen. Statusdateien werden erwartet als {s.ordner}/&lt;name&gt;.md</Text>
+        )}
+        {GRUPPEN.map(g => gruppeEl(g.id, g.titel, g.istZu, u.gruppen[g.id]))}
+        {u.ausgeblendet > 0 && <Text dimColor>{u.ausgeblendet} Statusdateien archivierter Sitzungen ausgeblendet</Text>}
+        {u.andere.arbeiten + u.andere.warten > 0 && (
+          <Text dimColor>
+            Andere Projekte: {u.andere.arbeiten} arbeiten, {u.andere.warten} warten auf dich
+          </Text>
+        )}
       </Box>
     )
   })
+}
+
+/** Untersitzung, die keine eigene Karte braucht: fertig oder ruhend, und unter ihr ebenso. */
+function istStill(n: Eintrag): boolean {
+  return (n.gruppe === 'fertig' || n.gruppe === 'ruht' || n.gruppe === 'unklar') && n.kinder.every(istStill)
+}
+
+function punktFarbe(n: Eintrag): string {
+  if (n.gruppe === 'unklar' || n.gruppe === 'ruht') return GRAU
+  if (n.karte?.ampel) return FARBE[n.karte.ampel]
+  return n.gruppe === 'wartet' ? 'warning' : n.gruppe === 'problem' ? 'error' : GRAU
 }
 
 /** Der Projektordner, zu dem die gezeigten Statusdateien gehören. */
@@ -338,30 +433,45 @@ function projektVon(s: Stand): string {
   return s.ordner.slice(0, -UNTER.length)
 }
 
-/** Dieselben Angaben als Textliste (Terminal, und Antwort von /sitzungen ohne Bereich). */
+/** Untersitzungen, die eine eigene Zeile weiter oben haben; im Baum steht dann nur ein Verweis. */
+function hervorgehoben(u: Uebersicht): Set<string> {
+  return new Set(GRUPPEN.flatMap(g => u.gruppen[g.id].filter(z => z.unter !== null).map(z => z.eintrag.schluessel)))
+}
+
+function zaehler(u: Uebersicht): string {
+  return `${u.warten} ${u.warten === 1 ? 'wartet' : 'warten'} auf dich · ${u.arbeiten} ${u.arbeiten === 1 ? 'arbeitet' : 'arbeiten'}`
+}
+
+/** Dieselben Angaben als Textliste (Terminal, Werkzeug `stand`, /sitzungen ohne Bereich). */
 function textListe(s: Stand): string[] {
   if (s.geladen === 0) return ['(wird gelesen …)']
   if (s.fehler !== null) return [`(${s.fehler})`]
-  if (s.karten.length === 0) return [`(keine Statusdateien in ${s.ordner})`]
   const jetzt = Date.now()
-  const aus: string[] = []
-  for (const { karte: k, tiefe } of ordne(s.karten)) {
+  const u = uebersicht(s, projektVon(s), jetzt)
+  if (GRUPPEN.every(g => u.gruppen[g.id].length === 0)) return [`(keine Sitzungen, keine Statusdateien in ${s.ordner})`]
+  const aus = [zaehler(u)]
+  if (s.app === null) aus.push('(ohne Auskunft der App: nur Statusdateien)')
+  const lege = (n: Eintrag, unter: string | null, tiefe: number) => {
     const ein = '  '.repeat(tiefe)
-    const ampel = k.istAlt ? 'alt' : k.ampel ? WORT[k.ampel] : '?'
-    const fs = k.x !== null ? ` ${k.x}/${k.y}` : ''
-    const fertig =
-      k.fehler !== null ? '' : istFertig(k) ? ' · ✓ fertig' : alleTeilziele(k) ? ' · Teilziele erledigt, Abschluss offen' : ''
-    aus.push(`${ein}[${ampel}] ${k.titel}${fs} · ${kurzStand(k.stand, jetzt)}${fertig}`)
-    if (k.fehler !== null) {
-      aus.push(`${ein}    Fehler: ${k.fehler}`)
-      continue
-    }
-    if (k.wartetAuf) aus.push(`${ein}    wartet auf: ${k.wartetAuf}`)
-    if (k.naechster) aus.push(`${ein}    → ${k.naechster}`)
-    for (const l of k.legende ?? []) aus.push(`${ein}       ${l.kuerzel} = ${l.text}`)
-    if (k.probleme.length) aus.push(`${ein}    Probleme: ${k.probleme.slice(0, MAX_PUNKTE).join(' · ')}`)
-    if (k.hinweise.length) aus.push(`${ein}    Hinweis: ${k.hinweise.join('; ')}`)
-    if (k.istAlt) aus.push(`${ein}    Datei ${alter(jetzt, k.mtimeMs)} geändert`)
+    const fs = n.karte && n.karte.x !== null ? ` ${n.karte.x}/${n.karte.y}` : ''
+    aus.push(`${ein}- ${n.titel}${fs}${n.sitzung ? ` (${n.sitzung})` : ''}${unter ? ` · unter: ${unter}` : ''}`)
+    if (n.gruppe === 'fertig' || n.gruppe === 'unklar' || n.gruppe === 'ruht') return
+    for (const a of angaben(n, jetzt, ms => dauer(jetzt, ms))) aus.push(`${ein}    ${a.text}`)
+    for (const l of n.karte?.legende ?? []) aus.push(`${ein}    ${l.kuerzel} = ${l.text}`)
   }
+  const oben = hervorgehoben(u)
+  const baum = (n: Eintrag, unter: string | null, tiefe: number) => {
+    lege(n, unter, tiefe)
+    for (const k of n.kinder) {
+      if (oben.has(k.schluessel)) aus.push(`${'  '.repeat(tiefe + 1)}- ${k.titel} · steht oben`)
+      else baum(k, null, tiefe + 1)
+    }
+  }
+  for (const g of GRUPPEN) {
+    if (u.gruppen[g.id].length === 0) continue
+    aus.push(`${g.titel} (${u.gruppen[g.id].length})`)
+    for (const z of u.gruppen[g.id]) baum(z.eintrag, z.unter, 0)
+  }
+  if (u.ausgeblendet > 0) aus.push(`(${u.ausgeblendet} Statusdateien archivierter Sitzungen ausgeblendet)`)
   return aus
 }

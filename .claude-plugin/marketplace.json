@@ -16,7 +16,7 @@
     {
       "name": "sitzungen",
       "source": "./sitzungen",
-      "description": "Seitenbereich „Sitzungen“: zeigt die Statusdateien .analysis/sitzungen/*.md aller Sitzungen eines Projekts laufend als Karten, mit Ampel, Fortschritt, nächstem Schritt und Sprung in die Sitzung.",
+      "description": "Seitenbereich „Sitzungen“: was wartet auf dich, was läuft, was ist fertig? Statusdateien .analysis/sitzungen/*.md, abgeglichen mit der Sitzungsliste der Desktop-App, dazu Ziel und aktuelle Aufgabe langer Läufe.",
       "license": "MIT"
     }
   ]

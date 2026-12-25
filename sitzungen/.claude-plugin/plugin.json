@@ -1,7 +1,7 @@
 {
   "name": "sitzungen",
-  "version": "0.3.0",
-  "description": "Seitenbereich „Sitzungen“: zeigt die Statusdateien .analysis/sitzungen/*.md aller Sitzungen eines Projekts laufend als Karten",
+  "version": "0.4.0",
+  "description": "Seitenbereich „Sitzungen“: was läuft, was wartet, was fertig ist: Statusdateien .analysis/sitzungen/*.md eines Projekts, abgeglichen mit der Sitzungsliste der Desktop-App",
   "author": {
     "name": "Jens Sonnenberg"
   },

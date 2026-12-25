@@ -5,7 +5,7 @@ Mods for [Claude Code](https://claude.com/claude-code): changes to Claude's own 
 | Mod | What it does |
 | --- | --- |
 | [open-decisions](open-decisions/) | Tracks the decisions Claude leaves to you in a pane beside the chat, with context, options and a recommendation, answered with one click; plus a status band above the prompt and highlighted user messages. |
-| [sitzungen](sitzungen/) | A "Sitzungen" pane (German) that keeps the status files `.analysis/sitzungen/*.md` of all sessions of a project in view as cards: traffic light, progress, next step, what each waits for, sub-sessions inside their parent, and a click that opens the session beside the chat. |
+| [sitzungen](sitzungen/) | A "Sitzungen" pane (German) that shows which sessions of a project wait for you, which are running and which are done: status files `.analysis/sitzungen/*.md` matched with the desktop app's session list, the current goal and task of long runs, sub-sessions under their parent, and a click that opens a session beside the chat. |
 
 [![open-decisions in Claude Desktop: the Open decisions pane beside the chat, with two decisions, their options and a starred recommendation](open-decisions/docs/screenshot.png)](open-decisions/)
 

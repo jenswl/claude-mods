@@ -1,12 +1,10 @@
 import type { Ampel, Karte } from '../types'
 
-export const TAG_MS = 24 * 60 * 60 * 1000
-
 const AMPELN: readonly Ampel[] = ['gruen', 'gelb', 'rot']
 const PFLICHT = ['name', 'titel', 'ampel', 'stand'] as const
 
 /** Leere Karte für eine Datei, die nicht gelesen werden konnte. */
-export function fehlerKarte(datei: string, mtimeMs: number, jetzt: number, fehler: string): Karte {
+export function fehlerKarte(datei: string, mtimeMs: number, fehler: string): Karte {
   return {
     datei,
     name: datei.replace(/\.md$/i, ''),
@@ -16,15 +14,13 @@ export function fehlerKarte(datei: string, mtimeMs: number, jetzt: number, fehle
     ampel: null,
     x: null,
     y: null,
-    seit: '',
     stand: '',
     wartetAuf: '',
     naechster: '',
     erfuellt: [],
     offen: [],
     probleme: [],
-    mtimeMs,
-    istAlt: mtimeMs > 0 && jetzt - mtimeMs > TAG_MS,
+    standMs: mtimeMs,
     legende: [],
     hinweise: [],
     fehler,
@@ -129,15 +125,30 @@ function abschnittsName(kopf: string): string {
     .replace(/[^a-z]/g, '')
 }
 
+const NICHTS = /^(keine?[srn]?|nichts|niemand(en)?|–|-|—)\.?$/i
+
+/** Steht da nur „keine“, „nichts“ oder ein Strich? */
+function istNichts(text: string): boolean {
+  return NICHTS.test(text.replace(/[„“"]/g, '').trim())
+}
+
+/** „2026-12-20 11:46“ (Ortszeit) als ms seit 1970, null wenn unlesbar. */
+export function zeitVon(stand: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(stand)
+  if (!m) return null
+  const [j, mo, t, h, mi] = m.slice(1).map(Number) as [number, number, number, number, number]
+  return new Date(j, mo - 1, t, h, mi).getTime()
+}
+
 /** Liest eine Statusdatei nach dem Format des Skills `sitzungsstatus`. */
-export function parseStatus(datei: string, text: string, mtimeMs: number, jetzt: number): Karte {
+export function parseStatus(datei: string, text: string, mtimeMs: number): Karte {
   const zeilen = text.replace(/^﻿/, '').replace(/\r/g, '').split('\n')
   if (zeilen[0]?.trim() !== '---') {
-    return fehlerKarte(datei, mtimeMs, jetzt, 'kein Kopfstück (erste Zeile ist nicht „---“)')
+    return fehlerKarte(datei, mtimeMs, 'kein Kopfstück (erste Zeile ist nicht „---“)')
   }
   const ende = zeilen.findIndex((z, i) => i > 0 && z.trim() === '---')
   if (ende < 0) {
-    return fehlerKarte(datei, mtimeMs, jetzt, 'Kopfstück ohne schließendes „---“')
+    return fehlerKarte(datei, mtimeMs, 'Kopfstück ohne schließendes „---“')
   }
 
   const felder: Record<string, string> = {}
@@ -167,7 +178,7 @@ export function parseStatus(datei: string, text: string, mtimeMs: number, jetzt:
     }
   }
   const liste = (n: string) =>
-    (abschnitte[n] ?? []).filter(p => !/^(keine?s?|–|-|—)\.?$/i.test(p.replace(/[„“"]/g, '').trim()))
+    (abschnitte[n] ?? []).filter(p => !istNichts(p))
 
   const hinweise: string[] = []
   for (const f of PFLICHT) if (!felder[f]) hinweise.push(`Feld „${f}“ fehlt`)
@@ -191,6 +202,7 @@ export function parseStatus(datei: string, text: string, mtimeMs: number, jetzt:
   const naechsterAbschnitt = (abschnitte.naechsterschritt ?? [])[0] ?? ''
   const naechster = felder.naechster_schritt || naechsterAbschnitt
   const offen = liste('offen')
+  const wartetAuf = istNichts(felder.wartet_auf ?? '') ? '' : (felder.wartet_auf ?? '')
   // Erklärungen nur aus Titel, Auftrag, Erfüllt, Offen, Probleme: „Nächster Schritt“
   // und „Verlauf“ beginnen oft mit Kürzel und Verb („R11 wertet aus“).
   const fundstellen = [
@@ -198,7 +210,7 @@ export function parseStatus(datei: string, text: string, mtimeMs: number, jetzt:
     ...['auftrag', 'erfuellt', 'offen', 'probleme'].flatMap(n => rohe[n] ?? []),
   ]
   const legende = legendeFuer(
-    [naechster, felder.wartet_auf ?? ''],
+    [naechster, wartetAuf],
     abschnitte.legende ?? [],
     fundstellen,
   )
@@ -212,48 +224,17 @@ export function parseStatus(datei: string, text: string, mtimeMs: number, jetzt:
     ampel,
     x,
     y,
-    seit: felder.seit ?? '',
     stand: felder.stand ?? '',
-    wartetAuf: felder.wartet_auf ?? '',
+    wartetAuf,
     naechster,
     erfuellt: liste('erfuellt'),
     offen,
     legende,
     probleme: liste('probleme'),
-    mtimeMs,
-    istAlt: mtimeMs > 0 && jetzt - mtimeMs > TAG_MS,
+    standMs: zeitVon(felder.stand ?? '') ?? mtimeMs,
     hinweise,
     fehler: null,
   }
-}
-
-/** Rang für die Reihenfolge: rot, gelb mit „wartet auf Jens“, übrige gelbe, fehlerhafte, grün. */
-export function rang(k: Karte): number {
-  if (k.ampel === 'rot') return 0
-  if (k.ampel === 'gelb') return /\bjens\b/i.test(k.wartetAuf) ? 1 : 2
-  if (k.ampel === 'gruen') return 4
-  return 3
-}
-
-function vergleiche(a: Karte, b: Karte): number {
-  return rang(a) - rang(b) || b.stand.localeCompare(a.stand) || a.name.localeCompare(b.name)
-}
-
-export type Zeile = { karte: Karte; tiefe: number }
-export type Knoten = { karte: Karte; kinder: Knoten[] }
-
-/** Dieselbe Ordnung wie `ordne`, als Baum: Untersitzungen unter ihrer Elternsitzung. */
-export function baum(karten: readonly Karte[]): Knoten[] {
-  const wurzeln: Knoten[] = []
-  const stapel: Knoten[] = []
-  for (const { karte, tiefe } of ordne(karten)) {
-    const knoten: Knoten = { karte, kinder: [] }
-    stapel.length = tiefe
-    if (tiefe === 0) wurzeln.push(knoten)
-    else stapel[tiefe - 1]!.kinder.push(knoten)
-    stapel[tiefe] = knoten
-  }
-  return wurzeln
 }
 
 /** Alle gezählten Teilziele erledigt (`x = y`)? Sagt noch nicht, dass die Sitzung abgeschlossen ist. */
@@ -287,48 +268,4 @@ export function kurzStand(stand: string, jetzt: number): string {
 export function balken(x: number, y: number, breite = 10): { voll: string; leer: string } {
   const n = Math.max(0, Math.min(breite, Math.round((x / y) * breite)))
   return { voll: '▰'.repeat(n), leer: '▱'.repeat(breite - n) }
-}
-
-/**
- * Ordnet die Karten: oben nach Rang, Untersitzungen (Feld `eltern`) eingerückt
- * unter ihrer Elternsitzung, wenn diese auch eine Datei hat.
- */
-export function ordne(karten: readonly Karte[]): Zeile[] {
-  const nachSitzung = new Map<string, Karte>()
-  for (const k of karten) if (k.sitzung) nachSitzung.set(k.sitzung, k)
-
-  const kinder = new Map<string, Karte[]>()
-  const oben: Karte[] = []
-  for (const k of karten) {
-    const eltern = k.eltern && k.eltern !== k.sitzung ? nachSitzung.get(k.eltern) : undefined
-    if (eltern) {
-      const l = kinder.get(eltern.sitzung) ?? []
-      l.push(k)
-      kinder.set(eltern.sitzung, l)
-    } else oben.push(k)
-  }
-
-  const zeilen: Zeile[] = []
-  const gesehen = new Set<Karte>()
-  const lege = (k: Karte, tiefe: number) => {
-    if (gesehen.has(k)) return
-    gesehen.add(k)
-    zeilen.push({ karte: k, tiefe })
-    for (const kind of [...(kinder.get(k.sitzung) ?? [])].sort(vergleiche)) lege(kind, tiefe + 1)
-  }
-  for (const k of [...oben].sort(vergleiche)) lege(k, 0)
-  // Karten in einem Kreis aus Eltern-Verweisen: oben anhängen statt verlieren
-  for (const k of [...karten].sort(vergleiche)) lege(k, 0)
-  return zeilen
-}
-
-/** „vor 5 min“, „vor 3 h“, „vor 2 Tagen“. */
-export function alter(jetzt: number, ms: number): string {
-  if (ms <= 0) return 'unbekannt'
-  const min = Math.max(0, Math.round((jetzt - ms) / 60000))
-  if (min < 1) return 'gerade eben'
-  if (min < 60) return `vor ${min} min`
-  const h = Math.round(min / 60)
-  if (h < 48) return `vor ${h} h`
-  return `vor ${Math.round(h / 24)} Tagen`
 }
