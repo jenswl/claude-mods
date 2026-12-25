@@ -28,6 +28,19 @@ When Claude ends an answer with a decision for you, it records the decision in a
 
 Your own messages are drawn green and question dialogs get a light-yellow frame, so the turns you took stand out from Claude's output.
 
+## Phone widget
+
+Off by default. Turned on, every open decision is also a small file in your own Google Drive (`open-decisions-mailbox …`), where the Claude Home Screen widget "Offene Entscheidungen" shows it and writes your pick back.
+
+1. Connect Google Drive in Claude's settings; `/mcp` then lists it as `claude.ai Google Drive`.
+2. Run `/plugin configure open-decisions@jenswl-mods` and turn on **Phone widget**, then `/reload-plugins`.
+
+- **What leaves the machine:** title, context, options with notes, and the name of the project folder. Leave it off where decisions must not go to your Drive.
+- The mod looks every 20 seconds, and only while decisions are open. A pick is taken only if it names an option of the question as it stands now.
+- The session has to be running. An answer given while it is closed waits in Drive and is taken when you resume it; one given after you stopped a turn waits until you type something.
+- Notes and questions that take several options stay in the pane.
+- Answered and closed decisions go to Drive's trash. Files left behind by lost sessions follow after 14 days.
+
 ## Claude Desktop
 
 - The pane opens beside the chat. When the app kept it closed or shrank it to a widget, the badge brings it back.

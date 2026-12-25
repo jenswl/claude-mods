@@ -1,11 +1,25 @@
 {
   "name": "open-decisions",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Tracks the decisions Claude leaves to you in a pane beside the chat, with context, options and a recommendation, answered with one click; plus a status band above the prompt and highlighted user messages.",
   "author": {
     "name": "Jens Sonnenberg"
   },
   "license": "MIT",
   "repository": "https://github.com/jenswl/claude-mods",
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "phoneWidget": {
+      "type": "boolean",
+      "title": "Phone widget",
+      "description": "Put open decisions into your own Google Drive, so that the Home Screen widget can show and answer them. Their titles, contexts and options then leave this machine.",
+      "default": false
+    },
+    "driveServer": {
+      "type": "string",
+      "title": "Google Drive server",
+      "description": "The Google Drive connector's name as /mcp lists it.",
+      "default": "claude.ai Google Drive"
+    }
+  }
 }

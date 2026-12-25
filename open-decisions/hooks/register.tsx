@@ -2,6 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Answer, Decision, DecisionOption, OpenDecisions, Phase } from '../types'
+import { MAILBOX, cardOf, mailKey, mailsOf, resultOf } from './mailbox'
+import type { Mail } from './mailbox'
 
 type Rgb = readonly [number, number, number]
 
@@ -572,7 +574,8 @@ const hold = ($: EngineInterface) => {
 
 // Sends a pick or note as the person's own words: at once when the session is idle, else with
 // Claude's next step. Resolves whether it waits for that.
-const deliver = async ($: EngineInterface, answer: Answer) => {
+// One from the phone has no press behind it, so it names no consent.
+const deliver = async ($: EngineInterface, answer: Answer, isFromPhone = false) => {
   // Claimed before the first wait: a press right behind this one waits for the turn it starts.
   const isIdle = !isTurnRunning && inFlight.size === 0
   if (isIdle) inFlight.add(answer)
@@ -592,7 +595,7 @@ const deliver = async ($: EngineInterface, answer: Answer) => {
     hold($)
     return true
   }
-  submit($, [answer], consentText(answer))
+  submit($, [answer], isFromPhone ? undefined : consentText(answer))
   return false
 }
 
@@ -666,7 +669,7 @@ const toggleTick = async ($: EngineInterface, decision: Decision, label: string)
 // Picking an option answers the decision, with the ready note as its note:
 // a recorded one goes into the session as the person's choice, a dialog question to its
 // call. Either leaves the pane at once. On a multi-select question a pick ticks.
-const choose = async ($: EngineInterface, decision: Decision, option: DecisionOption) => {
+const choose = async ($: EngineInterface, decision: Decision, option: DecisionOption, isFromPhone = false) => {
   if (decision.source === 'ask' && decision.multiSelect) return toggleTick($, decision, option.label)
   const note = await takeStaged($, decision.id)
   if (decision.source === 'ask') return answerAsk($, decision, withNote(option.label, note))
@@ -675,7 +678,7 @@ const choose = async ($: EngineInterface, decision: Decision, option: DecisionOp
   if (decision.key !== undefined && picked.has(decision.key)) return
   picked.add(decision.key ?? '')
   const pick = bareLabel(option.label)
-  const isWaiting = await deliver($, { decision, pick, note, at: Date.now() })
+  const isWaiting = await deliver($, { decision, pick, note, at: Date.now() }, isFromPhone)
   const what = note === '' ? pick : `${pick} + note`
   toast($, isWaiting ? `Queued: ${what}. Claude gets it with its next step.` : `Sent: ${what}`)
 }
@@ -685,6 +688,110 @@ const answerTicked = async ($: EngineInterface, decision: Decision) => {
   const note = await takeStaged($, decision.id)
   if (labels.length === 0 && note === '') return toast($, 'Tick an option or write a note first.')
   await answerAsk($, decision, withNote(labels.join(', '), note))
+}
+
+// The phone's mailbox (see mailbox.ts), off until the person turns it on in the plugin's options:
+// the open decisions then leave this machine for their own Google Drive.
+const MAIL_MS = 20_000
+const MAIL_SETTLE_MS = 2 * 60_000
+const MAIL_KEEP_MS = 14 * 24 * 60 * 60 * 1000
+let mailServer = ''
+let mailer: { cancel: () => void } | undefined
+let isMailing = false
+let isMailSwept = false
+let isMailFailureShown = false
+// What this process put there, by the decision's key: Drive may list a new file a moment late.
+const posted = new Map<string, { file: string; at: number }>()
+
+const drive = async ($: EngineInterface, tool: string, args: Record<string, unknown>) =>
+  resultOf(await $.mcp.call(mailServer, tool, args))
+
+const trashMail = async ($: EngineInterface, mail: Pick<Mail, 'file' | 'key'>) => {
+  await drive($, 'trash_file', { fileId: mail.file })
+  posted.delete(mail.key)
+}
+
+const postMail = async ($: EngineInterface, decision: Decision, body: string, project: string, at: number) => {
+  const made = await drive($, 'create_file', {
+    title: `${MAILBOX} ${project}`,
+    textContent: decision.title,
+    contentMimeType: 'text/plain',
+    disableConversionToGoogleType: true,
+  })
+  if (typeof made.id !== 'string') throw new Error('Drive gave no file id')
+  posted.set(mailKey(decision), { file: made.id, at })
+  await drive($, 'update_file', { fileId: made.id, description: body })
+}
+
+// Brings the mailbox in line with the open decisions, and takes the answers the phone left there.
+// An answer counts only as one of the options shown, on the question as it stands now.
+const syncMail = async ($: EngineInterface) => {
+  if (mailServer === '' || isMailing) return
+  const open = Object.values(await read($, decisions)).filter(one => one.source === 'tool' || asking.has(one.call ?? ''))
+  if (open.length === 0 && posted.size === 0 && isMailSwept) return
+  isMailing = true
+  try {
+    const now = await $.clock.now()
+    const sid = await $.session.id()
+    const project = (await $.session.cwd()).split(/[\\/]/).filter(part => part !== '').at(-1) ?? ''
+    const mails = mailsOf(
+      await drive($, 'search_files', { query: `title contains '${MAILBOX}'`, pageSize: 100, excludeContentSnippets: true }),
+    )
+    // After an interruption the engine takes no prompt until the person types: the answer waits.
+    const taken = new Set<string>()
+    const canTake = (await read($, phase)) !== 'aborted'
+    for (const decision of open) {
+      const key = mailKey(decision)
+      const mail = mails.find(one => one.key === key)
+      const own = posted.get(key)
+      if (mail === undefined && own !== undefined && now - own.at < MAIL_SETTLE_MS) continue
+      const card = cardOf(decision, recommendedIndex(decision), { sid, project, at: mail?.at || own?.at || now })
+      const body = JSON.stringify(card)
+      if (mail === undefined) {
+        await postMail($, decision, body, project, now)
+        continue
+      }
+      // A forked session holds the same decision: the one that posted it answers for both, unless it is gone.
+      const isMine = mail.sid === sid || (mail.pick !== undefined && now - mail.modified > MAIL_SETTLE_MS)
+      if (!isMine) continue
+      if (mail.pick === undefined) {
+        if (mail.body !== body) await drive($, 'update_file', { fileId: mail.file, description: body })
+        continue
+      }
+      const option = decision.options.find(one => one.label === mail.pick)
+      if (option === undefined || mail.rev !== card.rev || decision.multiSelect === true) {
+        await drive($, 'update_file', { fileId: mail.file, description: body })
+        toast($, `The answer from the phone no longer fits "${decision.title}": please decide again.`)
+        continue
+      }
+      if (!canTake) continue
+      // Out of the mailbox first: whatever happens next, it is not taken twice.
+      await trashMail($, mail)
+      taken.add(mail.file)
+      if ((await read($, decisions))[decision.id] !== undefined) await choose($, decision, option, true)
+    }
+    const keys = new Set(Object.values(await read($, decisions)).map(mailKey))
+    for (const mail of mails) {
+      if (taken.has(mail.file)) continue
+      const isOver = (mail.sid === sid || posted.has(mail.key)) && !keys.has(mail.key)
+      const isOld = mail.modified > 0 && now - mail.modified > MAIL_KEEP_MS
+      if (isOver || (isOld && !keys.has(mail.key))) {
+        await trashMail($, mail).catch((error: unknown) => log($, 'phone mailbox', error))
+      }
+    }
+    for (const [key, own] of [...posted]) {
+      // Closed before Drive listed it.
+      if (!keys.has(key) && !mails.some(one => one.key === key)) await trashMail($, { file: own.file, key })
+    }
+    isMailSwept = true
+    isMailFailureShown = false
+  } catch (error) {
+    log($, 'phone mailbox', error)
+    if (!isMailFailureShown) toast($, `Phone widget: ${errorText(error)}`)
+    isMailFailureShown = true
+  } finally {
+    isMailing = false
+  }
 }
 
 const startNote = async ($: EngineInterface, id: string) => {
@@ -799,7 +906,9 @@ const trackBackground = async ($: EngineInterface, call: { tool_use_id?: string;
   }
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  mailServer = options.phoneWidget === true ? String(options.driveServer ?? '').trim() : ''
+
   on('session.start', async ($, e, next) => {
     try {
       await $.tool.register({
@@ -867,6 +976,13 @@ export const register: Register = on => {
       await syncClosed($)
     } catch (error) {
       log($, 'decision sync', error)
+    }
+    try {
+      mailer?.cancel()
+      isMailSwept = false
+      if (mailServer !== '') mailer = $.clock.every(MAIL_MS, () => syncMail($))
+    } catch (error) {
+      log($, 'phone mailbox', error)
     }
     try {
       await resendWaiting($)
